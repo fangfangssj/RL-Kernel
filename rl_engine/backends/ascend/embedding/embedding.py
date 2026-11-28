@@ -20,28 +20,69 @@ except ImportError:  # pragma: no cover - Ascend extension not built
 
 _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 
+# The Ascend group-table kernel derives the id -> rows mapping from a stable
+# fp32 argsort. fp32 represents every integer below 2**24 exactly, so ids
+# stay exact as long as the vocab fits; larger tables (>= 137 GB of weights at
+# hidden 4096) fall back to the reference formula.
+_MAX_EXACT_SORT_VOCAB = 1 << 24
+
+_CORE_NUM: int | None = None
+
+
+def _vector_core_num(device: torch.device) -> int:
+    """Cached AIV core count used to size the launch grids (0 = unknown)."""
+    global _CORE_NUM
+    if _CORE_NUM is None:
+        try:
+            props = torch.npu.get_device_properties(device)
+            _CORE_NUM = int(getattr(props, "vector_core_num", 0) or 0)
+        except Exception:  # pragma: no cover - properties unavailable
+            _CORE_NUM = 0
+    return _CORE_NUM
+
 
 def _deterministic_embedding_grad_weight(
     ids: torch.Tensor,
-    grad_rows: torch.Tensor,
+    grad_output: torch.Tensor,
     *,
     weight_shape: tuple[int, ...],
     weight_dtype: torch.dtype,
 ) -> torch.Tensor:
-    # Bitwise-identical backward by construction: the SM90 CUDA op's backward
-    # is itself pure PyTorch (sorted-segment dweight), so the Ascend op reuses
-    # the exact same function. Every op in it (mask, stable argsort,
-    # unique_consecutive, fixed-order accumulation) is deterministic on NPU,
-    # hence grad_weight matches the CUDA op bit for bit on identical inputs.
-    from rl_engine.backends.cuda.embedding.embedding import (
-        _deterministic_embedding_grad_weight as _cuda_grad_weight,
-    )
+    # Bitwise-identical backward to the SM90 CUDA op: same stable-sorted
+    # segments and the same fixed left-to-right accumulation order per id, but
+    # executed by the Ascend C dweight kernel instead of the padded-tensor
+    # PyTorch formula (which materialises (unique, max_count, hidden) and pays
+    # several host synchronisations). Only the id grouping is prepared with
+    # torch ops, all of them with data-independent output shapes so the op
+    # never drains the stream.
+    vocab_size = int(weight_shape[0])
+    hidden_size = int(weight_shape[1])
+    device = grad_output.device
+    if ids.numel() == 0 or hidden_size == 0:
+        return torch.zeros(weight_shape, device=device, dtype=weight_dtype)
+    if vocab_size > _MAX_EXACT_SORT_VOCAB or vocab_size > 2**31 - 1:
+        from rl_engine.backends.cuda.embedding.embedding import (
+            _deterministic_embedding_grad_weight as _cuda_grad_weight,
+        )
 
-    return _cuda_grad_weight(
+        return _cuda_grad_weight(
+            ids.reshape(-1),
+            grad_output.reshape(ids.numel(), hidden_size),
+            weight_shape=weight_shape,
+            weight_dtype=weight_dtype,
+        )
+
+    # One extension call derives the id -> rows grouping (stable sort of the
+    # fp32 id key on the AI core) and runs the two Ascend C kernels; the
+    # grad_weight table is allocated + zeroed there. The old pure-PyTorch
+    # formula needed ~20 ops per call, several of them host-synchronising.
+    return _C_npu.embedding_ascend_dweight(
         ids,
-        grad_rows,
-        weight_shape=weight_shape,
-        weight_dtype=weight_dtype,
+        grad_output,
+        vocab_size,
+        hidden_size,
+        weight_dtype,
+        _vector_core_num(device),
     )
 
 
@@ -51,20 +92,23 @@ class _AscendEmbeddingFunction(torch.autograd.Function):
         ctx.save_for_backward(token_ids)
         ctx.weight_shape = tuple(weight.shape)
         ctx.weight_dtype = weight.dtype
-        ctx.output_fp32 = bool(output_fp32)
-        return _C_npu.embedding_ascend(token_ids, weight.contiguous(), bool(output_fp32))
+        return _C_npu.embedding_ascend(
+            token_ids,
+            weight.contiguous(),
+            bool(output_fp32),
+            _vector_core_num(token_ids.device),
+        )
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (token_ids,) = ctx.saved_tensors
         grad_weight = None
         if ctx.needs_input_grad[1]:
-            ids = token_ids.reshape(-1).to(device=grad_output.device, dtype=torch.long)
-            hidden_size = int(ctx.weight_shape[1])
-            grad_rows = grad_output.reshape(ids.numel(), hidden_size)
+            # Single extension call: stable id grouping + the two Ascend C
+            # kernels + the zero-filled [vocab, hidden] result table.
             grad_weight = _deterministic_embedding_grad_weight(
-                ids,
-                grad_rows,
+                token_ids,
+                grad_output,
                 weight_shape=ctx.weight_shape,
                 weight_dtype=ctx.weight_dtype,
             )
@@ -85,7 +129,9 @@ class AscendEmbeddingOp(torch.nn.Module):
 
     Forward is a pure row gather (a byte copy of weight rows), so it is
     bitwise identical to the SM90 CUDA embedding kernel on identical inputs;
-    backward reuses the same sorted-segment dweight formula as the CUDA op.
+    backward runs the same deterministic sorted-segment dweight formula as the
+    CUDA op in a dedicated Ascend C kernel (fixed per-id accumulation order,
+    no atomics).
     """
 
     op_class = "elementwise"

@@ -55,6 +55,15 @@ def embedding_ascend(
     token_ids: torch.Tensor,
     weight: torch.Tensor,
     output_fp32: bool,
+    core_num: int = ...,
+) -> torch.Tensor: ...
+def embedding_ascend_dweight(
+    token_ids: torch.Tensor,
+    grad_output: torch.Tensor,
+    vocab: int,
+    hidden: int,
+    weight_dtype: torch.dtype,
+    core_num: int = ...,
 ) -> torch.Tensor: ...
 def fused_logp_ascend(
     logits: torch.Tensor,

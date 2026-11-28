@@ -36,7 +36,15 @@ torch::Tensor prefix_shared_attention_ascend_forward(
 
 torch::Tensor embedding_ascend_forward(torch::Tensor token_ids,
                                        torch::Tensor weight,
-                                       bool output_fp32);
+                                       bool output_fp32,
+                                       int64_t core_num);
+
+torch::Tensor embedding_ascend_dweight_auto(torch::Tensor token_ids,
+                                            torch::Tensor grad_rows,
+                                            int64_t vocab,
+                                            int64_t hidden,
+                                            c10::ScalarType weight_dtype,
+                                            int64_t core_num);
 
 torch::Tensor fused_logp_ascend_forward(torch::Tensor logits,
                                         torch::Tensor target);
@@ -126,7 +134,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           "Batch-invariant RMSNorm (Ascend C forward, rstd precomputed)");
     m.def("embedding_ascend",
           &embedding_ascend_forward,
+          py::arg("token_ids"),
+          py::arg("weight"),
+          py::arg("output_fp32"),
+          py::arg("core_num") = 0,
           "Batch-invariant token embedding (Ascend C forward)");
+    m.def("embedding_ascend_dweight",
+          &embedding_ascend_dweight_auto,
+          py::arg("token_ids"),
+          py::arg("grad_rows"),
+          py::arg("vocab"),
+          py::arg("hidden"),
+          py::arg("weight_dtype"),
+          py::arg("core_num") = 0,
+          "Deterministic sorted-segment embedding grad_weight (Ascend C)");
     m.def("fused_logp_ascend",
           &fused_logp_ascend_forward,
           "Batch-invariant fused selected-token log-probability (Ascend C forward)");

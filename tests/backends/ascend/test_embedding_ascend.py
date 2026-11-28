@@ -278,3 +278,283 @@ class TestAscendRegistryDispatch:
 
         op = kernel_registry.get_op("embedding", device="npu")
         assert type(op).__name__ == "AscendEmbeddingOp"
+
+
+# ---------------------------------------------------------------------------
+# Determinism: identical inputs, 100 repeats, raw-bit identical outputs
+# ---------------------------------------------------------------------------
+
+_GRAD_REFERENCE = _deterministic_embedding_grad_weight
+
+
+def _grad_reference(ids, grad_out, weight_shape, weight_dtype):
+    flat = ids.reshape(-1)
+    return _GRAD_REFERENCE(
+        flat,
+        grad_out.reshape(flat.numel(), weight_shape[1]),
+        weight_shape=tuple(weight_shape),
+        weight_dtype=weight_dtype,
+    )
+
+
+@requires_ascend
+class TestAscendEmbeddingDeterminism:
+    def test_forward_100_runs_bitwise(self):
+        op = _get_op()
+        token_ids, weight = _make_inputs((4, 7), dtype=torch.bfloat16, seed=21)
+        first = op(token_ids, weight)
+        for _ in range(99):
+            assert torch.equal(op(token_ids, weight), first)
+
+    def test_backward_100_runs_bitwise_with_duplicates(self):
+        """Repeated ids -> the fixed-order scatter-add must not drift."""
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(22)
+        weight = torch.randn(256, 512, dtype=torch.bfloat16, generator=generator).to("npu")
+        # Heavy duplicate pressure: 777 ids drawn from 8 values.
+        token_ids = (
+            torch.randint(0, 8, (777,), generator=generator).long().to("npu")
+        )
+        grad_out = torch.randn(777, 512, dtype=torch.bfloat16, generator=generator).to("npu")
+        first = None
+        for _ in range(100):
+            weight_g = weight.clone().requires_grad_(True)
+            op(token_ids, weight_g).backward(grad_out)
+            if first is None:
+                first = weight_g.grad.clone()
+            else:
+                assert torch.equal(weight_g.grad, first)
+
+
+# ---------------------------------------------------------------------------
+# Real Qwen3-8B dims, large id batches, unaligned hidden, boundary ids, seeds
+# ---------------------------------------------------------------------------
+
+_QWEN3_VOCAB = 151936
+_QWEN3_HIDDEN = 4096
+
+
+def _device_weight(vocab, hidden, dtype):
+    """Weight table generated on-device (a real 1.2 GB table is too big to
+    build on the host in every test). Contents do not matter: every assertion
+    compares against the same tensor."""
+    weight = torch.empty(vocab, hidden, dtype=dtype, device="npu")
+    weight.normal_()
+    return weight
+
+
+@requires_ascend
+class TestAscendEmbeddingRealShapes:
+    def test_qwen3_8b_dims_forward_backward_bitwise(self):
+        """Real Qwen3-8B input-embedding dims (vocab=151936, hidden=4096)."""
+        op = _get_op()
+        weight = _device_weight(_QWEN3_VOCAB, _QWEN3_HIDDEN, torch.bfloat16)
+        token_ids = torch.tensor(
+            [[0, _QWEN3_VOCAB - 1, 12345, 12345], [7, 0, _QWEN3_VOCAB - 1, 42]],
+            device="npu",
+        )
+        out = op(token_ids, weight)
+        assert torch.equal(out, weight[token_ids])
+        assert torch.equal(op.forward_fp32(token_ids, weight), weight[token_ids].float())
+
+        grad_out = torch.randn(2, 4, _QWEN3_HIDDEN, dtype=torch.bfloat16).to("npu")
+        weight_g = weight.clone().requires_grad_(True)
+        op(token_ids, weight_g).backward(grad_out)
+        want = _grad_reference(token_ids, grad_out, weight.shape, torch.bfloat16)
+        assert torch.equal(weight_g.grad, want)
+        del weight, weight_g, want
+        torch.npu.empty_cache()
+
+    @pytest.mark.parametrize("num_ids", [4096, 32768])
+    def test_large_id_batch_forward_bitwise(self, num_ids):
+        op = _get_op()
+        weight = _device_weight(4096, 4096, torch.bfloat16)
+        generator = torch.Generator(device="cpu").manual_seed(num_ids)
+        token_ids = torch.randint(0, 4096, (num_ids,), generator=generator).long().to("npu")
+        assert torch.equal(op(token_ids, weight), weight[token_ids])
+        del weight
+        torch.npu.empty_cache()
+
+    def test_large_hot_id_batch_backward_bitwise(self):
+        """4096 ids drawn from 8 values: maximum duplicate pressure."""
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(31)
+        weight = torch.randn(256, 4096, dtype=torch.bfloat16, generator=generator).to("npu")
+        token_ids = torch.randint(0, 8, (4096,), generator=generator).long().to("npu")
+        grad_out = torch.randn(4096, 4096, dtype=torch.bfloat16, generator=generator).to("npu")
+        weight_g = weight.clone().requires_grad_(True)
+        op(token_ids, weight_g).backward(grad_out)
+        assert torch.equal(weight_g.grad, _grad_reference(token_ids, grad_out, weight.shape, torch.bfloat16))
+
+    @pytest.mark.parametrize("hidden", [33, 129, 4097, 12289])
+    def test_unaligned_hidden_backward_bitwise(self, hidden):
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(hidden)
+        weight = torch.randn(256, hidden, dtype=torch.bfloat16, generator=generator).to("npu")
+        token_ids = torch.tensor([[3, 3, 0, 255]], device="npu")
+        grad_out = torch.randn(1, 4, hidden, dtype=torch.bfloat16, generator=generator).to("npu")
+        weight_g = weight.clone().requires_grad_(True)
+        op(token_ids, weight_g).backward(grad_out)
+        assert torch.equal(weight_g.grad, _grad_reference(token_ids, grad_out, weight.shape, torch.bfloat16))
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    def test_boundary_ids_forward_backward_bitwise(self, dtype):
+        """Ids 0 and vocab-1, with a duplicate group at each boundary."""
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(41)
+        vocab, hidden = 151936, 128
+        weight = torch.randn(vocab, hidden, dtype=dtype, generator=generator).to("npu")
+        token_ids = torch.tensor(
+            [[0, vocab - 1, 0, vocab - 1, 12345, 12345]], device="npu"
+        )
+        assert torch.equal(op(token_ids, weight), weight[token_ids])
+        grad_out = torch.randn(1, 6, hidden, dtype=dtype, generator=generator).to("npu")
+        weight_g = weight.clone().requires_grad_(True)
+        op(token_ids, weight_g).backward(grad_out)
+        assert torch.equal(weight_g.grad, _grad_reference(token_ids, grad_out, weight.shape, dtype))
+
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
+    def test_multi_seed_forward_backward_bitwise(self, seed):
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        weight = torch.randn(512, 256, dtype=torch.float32, generator=generator).to("npu")
+        token_ids = torch.randint(0, 512, (5, 9), generator=generator).long().to("npu")
+        assert torch.equal(op(token_ids, weight), weight[token_ids])
+        grad_out = torch.randn(5, 9, 256, dtype=torch.float32, generator=generator).to("npu")
+        weight_g = weight.clone().requires_grad_(True)
+        op(token_ids, weight_g).backward(grad_out)
+        assert torch.equal(
+            weight_g.grad, _grad_reference(token_ids, grad_out, weight.shape, torch.float32)
+        )
+
+    def test_int32_token_ids_bitwise(self):
+        op = _get_op()
+        token_ids, weight = _make_inputs((2, 3), dtype=torch.float16, seed=51)
+        assert torch.equal(op(token_ids.int(), weight), weight[token_ids])
+
+    def test_empty_id_list_backward(self):
+        from rl_engine import _C_npu
+
+        grad_weight = _C_npu.embedding_ascend_dweight(
+            torch.empty(0, dtype=torch.long, device="npu"),
+            torch.empty(0, 64, dtype=torch.float32, device="npu"),
+            128,
+            64,
+            torch.float32,
+            40,
+        )
+        assert grad_weight.shape == (128, 64)
+        assert grad_weight.dtype == torch.float32
+        assert torch.equal(grad_weight, torch.zeros(128, 64, device="npu"))
+
+
+# ---------------------------------------------------------------------------
+# Backward invariance: a group's gradient depends only on its own rows
+# ---------------------------------------------------------------------------
+
+
+@requires_ascend
+class TestAscendEmbeddingBackwardInvariance:
+    def test_grad_row_independent_of_batch_composition(self):
+        """The grad row of a fixed id is bitwise identical no matter which
+        other ids share the batch (groups are accumulated independently)."""
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(61)
+        weight = torch.randn(64, 128, dtype=torch.float32, generator=generator).to("npu")
+        rows = torch.randn(8, 128, dtype=torch.float32, generator=generator).to("npu")
+
+        def grad_rows(ids, grad):
+            weight_g = weight.clone().requires_grad_(True)
+            op(torch.tensor(ids, device="npu"), weight_g).backward(
+                torch.stack([grad[i] for i in range(len(grad))])
+            )
+            return weight_g.grad
+
+        # id 5 appears twice in both cases; case B adds unrelated ids. Both
+        # batches have the same max group size (2), so the reference's fixed
+        # accumulation order and its +0 padding pass are identical for id 5.
+        a = grad_rows([5, 5], torch.stack([rows[0], rows[1]]))
+        b = grad_rows([9, 5, 11, 5, 3], torch.stack([rows[2], rows[0], rows[3], rows[1], rows[4]]))
+        assert torch.equal(a[5], b[5])
+        # and both match the reference formula
+        assert torch.equal(
+            a,
+            _grad_reference(
+                torch.tensor([5, 5], device="npu"),
+                torch.stack([rows[0], rows[1]]),
+                (64, 128),
+                torch.float32,
+            ),
+        )
+
+    def test_padded_batch_forward_and_backward_bitwise(self):
+        """Padding with extra ids keeps the original rows/grads bitwise equal."""
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(62)
+        weight = torch.randn(128, 96, dtype=torch.bfloat16, generator=generator).to("npu")
+        core_ids = torch.tensor([7, 7, 42], device="npu")
+        grad_core = torch.randn(3, 96, dtype=torch.bfloat16, generator=generator).to("npu")
+        pad_ids = torch.tensor([1, 2, 3, 4, 5], device="npu")
+        grad_pad = torch.randn(5, 96, dtype=torch.bfloat16, generator=generator).to("npu")
+
+        out_core = op(core_ids, weight)
+        out_pad = op(torch.cat([core_ids, pad_ids]), weight)
+        assert torch.equal(out_pad[:3], out_core)
+
+        weight_g = weight.clone().requires_grad_(True)
+        op(torch.cat([core_ids, pad_ids]), weight_g).backward(torch.cat([grad_core, grad_pad]))
+        got = weight_g.grad
+        assert torch.equal(
+            got,
+            _grad_reference(
+                torch.cat([core_ids, pad_ids]),
+                torch.cat([grad_core, grad_pad]),
+                weight.shape,
+                torch.bfloat16,
+            ),
+        )
+        for token in (7, 42):
+            assert torch.equal(got[token], weight_g.grad[token])
+        # the padded-in ids only touch their own rows
+        assert torch.equal(got[9], torch.zeros(96, device="npu", dtype=torch.bfloat16))
+
+
+# ---------------------------------------------------------------------------
+# Out-of-range token ids trap on the device (async, like a CUDA device assert)
+# ---------------------------------------------------------------------------
+
+
+@requires_ascend
+def test_out_of_range_id_traps_device():
+    """An out-of-range id is rejected instead of reading outside the table.
+
+    The check runs inside the kernel (a device-side assert) so the forward
+    never has to drain the stream with a host-side min/max; the failure is
+    raised by the next synchronisation. Run in a subprocess because a device
+    trap leaves the NPU stream unusable.
+    """
+    import subprocess
+    import sys
+
+    script = "\n".join(
+        [
+            "import torch, torch_npu",
+            "from rl_engine import _C_npu",
+            "torch.npu.set_device(0)",
+            "w = torch.randn(8, 64, device='npu')",
+            "ids = torch.tensor([0, 1, 99], device='npu')",
+            "out = _C_npu.embedding_ascend(ids, w, False)",
+            "torch.npu.synchronize()",
+            "print('NO ERROR')",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    output = proc.stdout + proc.stderr
+    assert "NO ERROR" not in output
+    assert proc.returncode != 0
+    assert "out of range" in output
