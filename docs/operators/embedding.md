@@ -33,7 +33,7 @@ The op exposes the WS1 dual-path contract:
 | --- | --- | --- | --- |
 | PyTorch fallback | `NativeEmbeddingOp` | None | fp32 ground-truth reference; CPU and any GPU. |
 | CUDA SM90 (H200/Hopper) | `SM90EmbeddingOp` | `_C.embedding_sm90_forward` | Single-card batch-invariant forward backend; deterministic duplicate-id backward in the wrapper. |
-| Ascend NPU | `AscendEmbeddingOp` | `_C_npu.embedding_ascend` | Batch-invariant Ascend C forward (pure row copy); reuses the SM90 op's deterministic sorted-segment backward. |
+| Ascend NPU | `AscendEmbeddingOp` | `_C_npu.embedding_ascend`, `_C_npu.embedding_ascend_dweight` | Batch-invariant Ascend C forward (pure row copy) plus a dedicated deterministic sorted-segment dweight kernel (no atomics, fixed per-id accumulation order). |
 | Triton | `TritonEmbeddingOp` | `_embedding_fwd`, `_embedding_bwd` | CUDA gather with deterministic, atomic-free sorted-segment backward. |
 | ROCm | N/A | N/A | Falls back to the PyTorch native reference. |
 
@@ -62,14 +62,26 @@ On `npu` the priority is:
 2. `PYTORCH_NATIVE_EMBEDDING` — `NativeEmbeddingOp` (fallback).
 
 The Ascend kernel implements the same semantics as the SM90 CUDA kernel: a pure row
-gather (`out[t, :] = weight[token_ids[t], :]`). Every token row is copied end-to-end by
-exactly one AI-core block with a fixed tile size, so the copy sequence for a row depends
-only on `hidden`, never on the token count or block assignment. Because the copy performs
-no arithmetic, the Ascend output is **bitwise identical** to the CUDA kernel (and to the
-PyTorch reference) for identical inputs at every supported dtype; the fp32-output path
-upcasts the gathered rows afterwards, which is exact for bf16/fp16. The backward reuses the
-SM90 op's deterministic sorted-segment dweight (stable-sorted ids, fixed addition order),
-so duplicate-id gradients match the CUDA op bit for bit.
+gather (`out[t, :] = weight[token_ids[t], :]`). Work is split over `(token, hidden-chunk)`
+pairs so small batches still fill the AI cores; every output byte is written by exactly one
+block, and a byte copy is partition-invariant, so a token's gathered row depends only on
+`(weight row, hidden)` -- never on the token count, the position in the batch or the block
+assignment. Because the copy performs no arithmetic, the Ascend output is **bitwise
+identical** to the CUDA kernel (and to the PyTorch reference) at every supported dtype; the
+fp32-output path widens bf16/fp16 rows inside the gather kernel, which is exact. Token ids
+are range-checked on the device (a kernel assert surfaced by the next stream
+synchronisation) instead of with a host-side `min`/`max`, which used to drain the stream
+twice per call.
+
+The backward runs in two dedicated Ascend C kernels: a group-table kernel turns the
+stable-sorted ids into `(start, count, uid)` per distinct id, and a dweight kernel
+accumulates each group's gradient rows in the reference order and writes one row per group.
+The accumulation runs in the gradient dtype (fp32 add + round-to-nearest for bf16, which is
+bitwise identical to torch's bf16 add on NPU), reproduces the reference's `+0` pass for
+non-maximal groups, and never uses atomics, so duplicate-id gradients are bitwise
+reproducible and bitwise equal to `_deterministic_embedding_grad_weight`. Only the id sort
+stays on torch (fp32 stable sort, which runs on the AI core; int32/int64 argsort falls back
+to the AiCpu).
 
 ## Accuracy
 
@@ -108,6 +120,10 @@ python -m pytest \
   tests/ops/embedding/test_triton_embedding.py \
   tests/ops/embedding/test_canonical_embedding.py \
   tests/backends/ascend/test_embedding_ascend.py -v
+
+# Ascend benchmark (forward + backward vs the native op), inside the NPU lock:
+flock -w 7200 /opt/atomgit/rlk-opt/locks/npu.lock -c \
+  'cd <worktree> && python3 benchmarks/operators/embedding/benchmark_embedding.py --json out.json'
 ```
 
 Covers: correctness vs direct indexing (bitwise), dtype paths, non-int64 id tolerance,
@@ -125,7 +141,9 @@ Triton sorted-segment backward and canonical logical-row ordering.
 - `rl_engine/ops/embedding/canonical_embedding.py`
 - `csrc/cuda/embedding/embedding_lm_head_sm90.cu`
 - `rl_engine/backends/ascend/embedding/embedding.py` — Ascend deterministic op
-- `csrc/ascend/embedding_ascend.asc` — Ascend C forward kernel
+- `csrc/ascend/embedding_ascend.asc` — Ascend C forward (gather) kernel
+- `csrc/ascend/embedding_dweight_ascend.asc` — Ascend C deterministic grad_weight kernels
+- `benchmarks/operators/embedding/benchmark_embedding.py` — forward/backward benchmark
 - `csrc/ascend/npu_module.cpp` — shared pybind entry for `rl_engine._C_npu`
 - `rl_engine/runtime/registry.py`
 - `tests/ops/embedding/test_embedding.py`
@@ -137,9 +155,13 @@ Triton sorted-segment backward and canonical logical-row ordering.
 
 - The CUDA SM90 and Triton paths are single-card coverage, not TP/vocab-parallel
   integration paths.
-- Token ids must be in `[0, vocab)`. The Triton fast path reports invalid ids
-  asynchronously; use its explicit validator when the error must be raised at the call
-  boundary.
+- Token ids must be in `[0, vocab)`. The Ascend and Triton fast paths report invalid ids
+  asynchronously (a device-side assert / kernel check surfaced by the next
+  synchronisation); use an explicit validator when the error must be raised at the call
+  boundary. The Ascend backward itself drops out-of-range ids, like the reference formula.
+- The Ascend backward derives its id grouping from a stable fp32 sort, which is exact for
+  every id below `2**24`. Larger vocabs (impossible to materialise at hidden 4096: it would
+  need >= 137 GB of weights) use the reference formula instead.
 - The deterministic SM90 backward is a reference path, not a tuned training kernel.
 - The standalone operator has no logical-row metadata, so its deterministic guarantee is
   limited to a fixed flattened order. Cross-layout and cross-chunk invariance requires the

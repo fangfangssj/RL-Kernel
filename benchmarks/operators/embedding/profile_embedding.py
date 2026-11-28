@@ -78,6 +78,18 @@ def main():
 
     profile_case("bwd_qwen4096_bf16", step_qwen, args.out, iters=3)
 
+    # (d2) duplicate-heavy large batch (one group holds thousands of rows)
+    ids_hot = torch.randint(0, 8, (32768,), device=dev).long()
+    w_hot = torch.randn(1024, 4096, device=dev, dtype=torch.float32)
+    grad_hot = torch.randn(32768, 4096, device=dev, dtype=torch.float32)
+
+    def step_hot():
+        wg = w_hot.detach().clone().requires_grad_(True)
+        op(ids_hot, wg).backward(grad_hot)
+        return wg
+
+    profile_case("bwd_hot32768_fp32", step_hot, args.out, iters=2)
+
     # (e) native forward for reference kernel names
     profile_case("native_fwd_issue_fp32",
                  lambda: F.embedding(ids, w), args.out)
