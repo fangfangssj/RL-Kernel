@@ -304,3 +304,144 @@ class TestAscendRegistryDispatch:
 
         op = kernel_registry.get_op("attn", device="npu")
         assert type(op).__name__ == "NativeAttentionOp"
+
+
+# ---------------------------------------------------------------------------
+# Backward determinism / invariance
+# ---------------------------------------------------------------------------
+
+
+def _grads(op, q, k, v, grad_out, causal=True, mask=None):
+    qr = q.detach().clone().requires_grad_(True)
+    kr = k.detach().clone().requires_grad_(True)
+    vr = v.detach().clone().requires_grad_(True)
+    out = op(qr, kr, vr, causal=causal, key_padding_mask=mask)
+    out.backward(grad_out)
+    return qr.grad, kr.grad, vr.grad
+
+
+@requires_ascend
+class TestAscendAttentionGradientDeterminism:
+    def test_repeated_backward_bitwise(self):
+        dtype = torch.bfloat16
+        shape = (2, 8, 2, 128, 128)
+        op = _get_op()
+        q, k, v = _make_qkv(*shape, dtype, seed=5)
+        gg = torch.Generator(device="cpu").manual_seed(9)
+        grad_out = torch.randn(shape[0], shape[1], shape[3], _D, dtype=dtype,
+                               generator=gg).to("npu")
+        first = _grads(op, q, k, v, grad_out)
+        for _ in range(100):
+            again = _grads(op, q, k, v, grad_out)
+            assert torch.equal(first[0], again[0])
+            assert torch.equal(first[1], again[1])
+            assert torch.equal(first[2], again[2])
+
+    def test_grad_batch_size_invariance(self):
+        dtype = torch.bfloat16
+        op = _get_op()
+        gg = torch.Generator(device="cpu").manual_seed(21)
+        small_q, small_k, small_v = _make_qkv(1, 8, 2, 64, 64, dtype, seed=13)
+        small_go = torch.randn(1, 8, 64, _D, dtype=dtype, generator=gg).to("npu")
+        dq_s, dk_s, dv_s = _grads(op, small_q, small_k, small_v, small_go)
+        for batch in (2, 4, 8):
+            q, k, v = _make_qkv(batch, 8, 2, 64, 64, dtype, seed=13)
+            # Same upstream gradient for the compared batch element (batch 0)
+            # and different content for the extra batch entries.
+            go = torch.randn(batch, 8, 64, _D, dtype=dtype, generator=gg).to("npu")
+            go[0] = small_go[0]
+            dq, dk, dv = _grads(op, q, k, v, go)
+            assert torch.equal(dq[0], dq_s[0]), f"dq drift at batch={batch}"
+            assert torch.equal(dk[0], dk_s[0]), f"dk drift at batch={batch}"
+            assert torch.equal(dv[0], dv_s[0]), f"dv drift at batch={batch}"
+
+    def test_grad_block_striding(self):
+        # 2 * 8 * 128 = 2048 rows > MAX_BLOCKS (512) versus a one-row-per-block
+        # run with the same row 0 content: dQ of row 0 must be bitwise equal.
+        dtype = torch.float16
+        op = _get_op()
+        small_q, small_k, small_v = _make_qkv(1, 4, 2, 32, 32, dtype, seed=3)
+        gg = torch.Generator(device="cpu").manual_seed(31)
+        small_go = torch.randn(1, 4, 32, _D, dtype=dtype, generator=gg).to("npu")
+        dq_s, _, _ = _grads(op, small_q, small_k, small_v, small_go)
+        big_q, big_k, big_v = _make_qkv(2, 8, 2, 128, 128, dtype, seed=3)
+        big_go = torch.randn(2, 8, 128, _D, dtype=dtype, generator=gg).to("npu")
+        big_go[:, 0, 0, :] = small_go[0, 0, 0, :]
+        big_q[:, 0, 0, :] = small_q[0, 0, 0, :]
+        big_k[:, 0, :32, :] = small_k[0, 0, :, :]
+        big_v[:, 0, :32, :] = small_v[0, 0, :, :]
+        dq, _, _ = _grads(op, big_q, big_k, big_v, big_go)
+        assert torch.equal(dq[0, 0, 0], dq_s[0, 0, 0])
+
+    def test_decode_grads(self):
+        # Sq = 1 against a long key window.
+        dtype = torch.bfloat16
+        op = _get_op()
+        q, k, v = _make_qkv(1, 4, 2, 1, 300, dtype, seed=17)
+        gg = torch.Generator(device="cpu").manual_seed(33)
+        go = torch.randn(1, 4, 1, _D, dtype=dtype, generator=gg).to("npu")
+        dq, dk, dv = _grads(op, q, k, v, go, causal=True)
+        assert torch.isfinite(dq).all() and torch.isfinite(dk).all() and torch.isfinite(dv).all()
+        first = (dq, dk, dv)
+        again = _grads(op, q, k, v, go, causal=True)
+        for a, b in zip(first, again):
+            assert torch.equal(a, b)
+
+
+# ---------------------------------------------------------------------------
+# Padding invariance (bitwise)
+# ---------------------------------------------------------------------------
+
+
+@requires_ascend
+class TestAscendAttentionPaddingInvariance:
+    def test_right_padding_bitwise(self, ):
+        # Non-causal: appending masked-out keys must not change a single bit
+        # of the output, LSE, dQ/dK/dV. Keys 0..79 are identical in both runs.
+        dtype = torch.bfloat16
+        op = _get_op()
+        q, k, v = _make_qkv(2, 4, 2, 32, 128, dtype, seed=41)
+        gg = torch.Generator(device="cpu").manual_seed(43)
+        go = torch.randn(2, 4, 32, _D, dtype=dtype, generator=gg).to("npu")
+        mask = torch.ones(2, 128, dtype=torch.bool, device="npu")
+        mask[:, 80:] = False
+        out_p, lse_p = op.forward_with_lse(q, k, v, causal=False, key_padding_mask=mask)
+        dq_p, dk_p, dv_p = _grads(op, q, k, v, go, causal=False, mask=mask)
+
+        q2, k2, v2 = q.clone(), k[:, :, :80].contiguous(), v[:, :, :80].contiguous()
+        out_s, lse_s = op.forward_with_lse(q2, k2, v2, causal=False)
+        dq_s, dk_s, dv_s = _grads(op, q2, k2, v2, go, causal=False)
+        assert torch.equal(out_p, out_s)
+        assert torch.equal(lse_p, lse_s)
+        assert torch.equal(dq_p, dq_s)
+        assert torch.equal(dk_p[:, :, :80], dk_s)
+        assert torch.equal(dv_p[:, :, :80], dv_s)
+        # Masked-out keys receive exactly zero gradient.
+        assert torch.equal(dk_p[:, :, 80:], torch.zeros_like(dk_p[:, :, 80:]))
+        assert torch.equal(dv_p[:, :, 80:], torch.zeros_like(dv_p[:, :, 80:]))
+
+    def test_left_padding_bitwise(self):
+        # Non-causal: shifting the valid keys to start at a later physical
+        # offset (left padding) must not change the result bitwise -- the
+        # keyBegin-anchored tiling keeps the reduction grouping identical.
+        dtype = torch.bfloat16
+        op = _get_op()
+        pad = 37
+        q, k_full, v_full = _make_qkv(1, 4, 2, 16, 100 + pad, dtype, seed=47)
+        k = k_full[:, :, pad:].contiguous()
+        v = v_full[:, :, pad:].contiguous()
+        gg = torch.Generator(device="cpu").manual_seed(49)
+        go = torch.randn(1, 4, 16, _D, dtype=dtype, generator=gg).to("npu")
+        out_s, lse_s = op.forward_with_lse(q, k, v, causal=False)
+        dq_s, dk_s, dv_s = _grads(op, q, k, v, go, causal=False)
+
+        mask = torch.ones(1, 100 + pad, dtype=torch.bool, device="npu")
+        mask[:, :pad] = False
+        out_p, lse_p = op.forward_with_lse(q, k_full, v_full, causal=False,
+                                           key_padding_mask=mask)
+        dq_p, dk_p, dv_p = _grads(op, q, k_full, v_full, go, causal=False, mask=mask)
+        assert torch.equal(out_p, out_s)
+        assert torch.equal(lse_p, lse_s)
+        assert torch.equal(dq_p, dq_s)
+        assert torch.equal(dk_p[:, :, pad:], dk_s)
+        assert torch.equal(dv_p[:, :, pad:], dv_s)

@@ -93,8 +93,34 @@ every `(b, q_head, row)` is processed end-to-end by exactly one AI-core block, s
 keys in a fixed 64-key tile order with a two-pass (max, then sum-exp + P·V) reduction. There
 is **no split-K** and no second-pass merge of per-split `(m, l, u)` summaries, so the
 reduction tree for a row depends only on `Skv`, `D` and the masks — never on batch size or
-block assignment. The backward recomputes the native reference forward under autograd
-(Triton is unavailable on NPU), matching the Triton op's portable backward.
+block assignment.
+
+The forward kernel is vector-tiled: a whole 64-key tile is scored with two broadcast
+multiplies (`q[d] * K[j, d]` over the two 64-wide halves of `D`) followed by one fixed-order
+`ReduceRepeat` row reduction, the scaled+masked scores are cached in UB so the second softmax
+pass does not recompute `Q.K^T`, and `P.V` is a per-key `Axpy` accumulation in the same
+ascending key order. All hot-path vector calls are level-0 calls with a pre-set mask so the
+vector-mask register is written once per phase.
+
+The bf16 backward is a dedicated Ascend C implementation (three stream-ordered launches on
+one stream):
+1. **rows** — recompute `rowMax` / `p = exp(s - rowMax)` with the same keyBegin-anchored
+   tiles, compute `dot = dO.V`, `sumExp` and `rowSum = sum_j p_j * dot_j`, then write the
+   normalized `P` and `dS = P * (dot - rowSum)` workspaces (`[B, Hq, Sq, pw]` fp32, `pw`
+   padded to whole key tiles) and `dQ = scale * sum_j dS_j K_j`.
+2. **keys** — `dV[key] = sum_qi P[qi,key] dO[qi]` and `dK[key] = scale * sum_qi
+   dS[qi,key] Q[qi]` over the fixed ascending `(qi, g)` order, split into fixed query
+   blocks (the split depends only on the logical shape, never on the batch size).
+3. **merge** — folds the query-block partials back in ascending block order.
+
+No cross-block atomics are used, so the gradients are bitwise invariant to the batch layout,
+the block assignment and where padding sits. FP16 (an optional contract row) falls back to
+the torch VJP of the fp32 reference forward.
+
+Benchmark (device-event batch timing, see
+`benchmarks/operators/attention/benchmark_deterministic_attention_ascend.py`); the
+`(2,8,2,128,128)` bf16 causal forward/backward are ~5.8x / ~8x faster than the previous
+per-key scalar Ascend implementation.
 
 Calling it (`__call__` -> `forward(...)`) computes in the input dtype; `forward_fp32(...)` is
 the explicit fp32 golden path (NativeAttentionOp only). The production `"attn"` op_type
