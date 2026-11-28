@@ -48,6 +48,11 @@ torch::Tensor lm_head_ascend_forward(torch::Tensor hidden,
 
 torch::Tensor det_gemm_rowwise_ascend_fwd_fp32(torch::Tensor a, torch::Tensor b);
 
+torch::Tensor det_gemm_ascend_fwd_force_path(torch::Tensor a, torch::Tensor b,
+                                             int64_t path, bool outputFp32);
+
+void det_gemm_ascend_set_tuning(int64_t blockOverride, int64_t unused);
+
 torch::Tensor fused_linear_logp_ascend_forward(torch::Tensor hidden,
                                                torch::Tensor weight,
                                                torch::optional<torch::Tensor> bias,
@@ -146,6 +151,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("det_gemm_ascend_fwd",
           &det_gemm_ascend_fwd,
           "Batch-invariant deterministic GEMM (Ascend C forward, bf16)");
+    m.def("det_gemm_ascend_fwd_force_path",
+          &det_gemm_ascend_fwd_force_path,
+          "Test hook: deterministic GEMM forward with a forced kernel path");
+    m.def("det_gemm_ascend_set_tuning",
+          &det_gemm_ascend_set_tuning,
+          "Test hook: override the small-path block count (0 = default)");
     m.def("det_gemm_ascend_fwd_rhs_transposed",
           &det_gemm_ascend_fwd_rhs_transposed,
           "Batch-invariant deterministic GEMM with physical [N,K] rhs (Ascend C)");

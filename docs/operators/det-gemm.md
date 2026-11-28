@@ -58,6 +58,22 @@ explicitly.
   the CUDA kernel is not claimed — the guarantee is batch-invariant
   determinism and the contiguous-half-K TP property (the same platform-level
   contract every other Ascend kernel in this repo provides).
+- **Small-shape path**: plain forward shapes with at most 16384 row-tiles and
+  `R <= 8192` run `det_gemm_ascend_kernel_bf16_small`, a second kernel that
+  evaluates the *same* tree but is organised for launch-bound shapes: several
+  independent accumulation streams (rows sharing one RHS leaf, or leaves of a
+  single row) are interleaved so the vector pipe never waits on one dependent
+  chain; one DMA per leaf *group* replaces the per-leaf copy; the RHS
+  bf16->fp32 cast is shared by every row of the group; the defensive
+  zero-fills and per-element vector barriers are dropped; and one block per
+  vector core (40 AIVs on Ascend910_9362) owns a balanced range of column
+  groups. Column groups keep 128-column tiles and fold a final tile narrower
+  than 64 columns into the previous one, so vector ops never degenerate to a
+  handful of lanes. The path is bitwise identical to the generic kernel for
+  every shape routed to it; `tests/backends/ascend/test_det_gemm_ascend.py`
+  asserts that directly through the `det_gemm_ascend_fwd_force_path` test
+  hook. Transposed rhs/output layouts and larger shapes keep the generic
+  kernel untouched.
 
 Dtypes: BF16 in, FP32 accumulation, BF16 out (`forward_fp32` returns FP32).
 The reduction dimension is capped at 32768 (the training contract), matching

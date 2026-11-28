@@ -294,3 +294,128 @@ class TestAscendDetGemmBackward:
         actual = _C_npu.det_gemm_ascend_da(dc, b)
 
         assert torch.equal(actual, expected)
+
+
+# ---------------------------------------------------------------------------
+# Small-shape fast path
+# ---------------------------------------------------------------------------
+
+_SMALL_PATH_AVAILABLE = _ascend_kernel_available() and hasattr(
+    __import__("rl_engine.backends.ascend.gemm.det_gemm", fromlist=["_C_npu"])._C_npu,
+    "det_gemm_ascend_fwd_force_path",
+)
+
+requires_small_path = pytest.mark.skipif(
+    not _SMALL_PATH_AVAILABLE,
+    reason="small-shape kernel path hook not compiled into this _C_npu build.",
+)
+
+# Ragged / boundary shapes that exercise every small-path branch: full and
+# partial leaves (R % 32), single-column and merged column groups (N % 128),
+# a single row (leaf-interleaved mode), row groups, and a merged K tail.
+_SMALL_PATH_SHAPES = [
+    (128, 128, 128),  # issue shape
+    (1, 128, 128),  # single row: leaf-interleaved streams
+    (2, 128, 128),
+    (31, 128, 128),
+    (65, 128, 128),
+    (129, 128, 128),
+    (256, 128, 128),
+    (2, 1, 128),  # R=1 tail leaf
+    (2, 17, 32),  # R=17 tail leaf
+    (2, 33, 64),  # R=33 tail leaf
+    (2, 96, 128),
+    (128, 31, 128),  # partial tail leaf, wide row group
+    (128, 65, 128),
+    (128, 129, 128),
+    (128, 128, 1),  # N=1: single narrow column group
+    (128, 128, 31),
+    (128, 128, 65),  # merged narrow tail group
+    (128, 128, 129),  # merged narrow tail group
+    (128, 128, 255),
+    (128, 128, 257),
+    (31, 70, 65),  # ragged scalar-fallback shape
+    (1, 32, 32),  # single leaf, no tree merges
+    (64, 12288, 64),  # generic path (R above the small threshold)
+    (1, 3584, 3584),  # Qwen decode
+    (8, 3584, 3584),  # Qwen small prefill
+]
+
+
+@requires_ascend
+@requires_small_path
+class TestAscendDetGemmSmallPath:
+    @pytest.mark.parametrize("shape", _SMALL_PATH_SHAPES)
+    def test_small_path_is_bitwise_identical_to_generic(self, shape):
+        """Both kernels evaluate the same tree, so they must agree bitwise."""
+        from rl_engine.backends.ascend.gemm.det_gemm import _C_npu
+
+        m, k, n = shape
+        a, b = _rand(m, k, seed=21), _rand(k, n, seed=22)
+        for output_fp32 in (False, True):
+            generic = _C_npu.det_gemm_ascend_fwd_force_path(a, b, 1, output_fp32)
+            small = _C_npu.det_gemm_ascend_fwd_force_path(a, b, 2, output_fp32)
+            fused = _C_npu.det_gemm_ascend_fwd_force_path(a, b, 3, output_fp32)
+            assert torch.equal(generic, small), f"small path differs for {shape}"
+            assert torch.equal(generic, fused), f"fused small path differs for {shape}"
+
+    @pytest.mark.parametrize("shape", [(128, 128, 128), (8, 384, 512), (1, 2048, 3072)])
+    def test_small_path_matches_tree_reference(self, shape):
+        m, k, n = shape
+        op = _get_op()
+        a, b = _rand(m, k, seed=23), _rand(k, n, seed=24)
+        out = op(a, b)
+        torch.testing.assert_close(
+            out.float(), _k_tree_gemm(a, b).float(), atol=_ATOL, rtol=_RTOL
+        )
+
+    def test_small_path_batch_invariance(self):
+        # A single row's result must not depend on the other rows of the batch
+        # (or on how the block's row groups are formed).
+        op = _get_op()
+        k, n = 512, 384
+        b = _rand(k, n, seed=25)
+        row = _rand(1, k, seed=26)
+        out1 = op(row, b)
+        big = _rand(65, k, seed=27)
+        big[0] = row[0]
+        out65 = op(big, b)
+        assert torch.equal(out1[0], out65[0])
+
+    def test_small_path_padding_invariance(self):
+        op = _get_op()
+        m, k, n = 37, 512, 384
+        a, b = _rand(m, k, seed=28), _rand(k, n, seed=29)
+        base = op(a, b)
+        padded = op(torch.cat([a, _rand(11, k, seed=30)], dim=0), b)
+        assert torch.equal(base, padded[:m])
+
+    def test_small_path_tp2_contiguous_k_shards_match_full_bitwise(self):
+        # The TP=2 contract must also hold on the small-shape path.
+        op = _get_op()
+        m, k, n = 8, 1024, 384
+        a, b = _rand(m, k, seed=31), _rand(k, n, seed=32)
+        half = k // 2
+        full = op(a, b)
+        sharded = op(a[:, :half].contiguous(), b[:half].contiguous()) + op(
+            a[:, half:].contiguous(), b[half:].contiguous()
+        )
+        assert torch.equal(full, sharded)
+
+    @pytest.mark.parametrize("seed", [101, 202, 303])
+    def test_small_path_multi_seed_accuracy(self, seed):
+        m, k, n = 17, 200, 130
+        op = _get_op()
+        a, b = _rand(m, k, seed=seed), _rand(k, n, seed=seed + 1)
+        out = op(a, b)
+        torch.testing.assert_close(
+            out.float(), _k_tree_gemm(a, b).float(), atol=_ATOL, rtol=_RTOL
+        )
+
+    def test_small_path_determinism_100_runs(self):
+        m, k, n = 32, 256, 192
+        op = _get_op()
+        a, b = _rand(m, k, seed=41), _rand(k, n, seed=42)
+        first = op(a, b)
+        for _ in range(100):
+            assert torch.equal(op(a, b), first)

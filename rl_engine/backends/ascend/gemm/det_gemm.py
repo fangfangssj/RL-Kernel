@@ -176,12 +176,23 @@ class DetGemmAscendOp:
     def __call__(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         assert a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16, "BF16 only"
         assert a.device.type == "npu" and b.device.type == "npu", "Inputs must be on NPU"
-        return _DetGemmAscendFn.apply(a.contiguous(), b.contiguous(), False)
+        a = a.contiguous()
+        b = b.contiguous()
+        # No input needs a gradient, so no autograd node can be produced:
+        # skip the Function/apply machinery (several us per call) and launch
+        # the kernel directly. The result is identical either way.
+        if not a.requires_grad and not b.requires_grad:
+            return _C_npu.det_gemm_ascend_fwd(a, b)
+        return _DetGemmAscendFn.apply(a, b, False)
 
     def forward_fp32(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         assert a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16, "BF16 only"
         assert a.device.type == "npu" and b.device.type == "npu", "Inputs must be on NPU"
-        return _DetGemmAscendFn.apply(a.contiguous(), b.contiguous(), True)
+        a = a.contiguous()
+        b = b.contiguous()
+        if not a.requires_grad and not b.requires_grad:
+            return _C_npu.det_gemm_ascend_fwd_fp32(a, b)
+        return _DetGemmAscendFn.apply(a, b, True)
 
     def forward_accum_fp32(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """FP32-accumulation rowwise GEMM, the twin of the CUDA op's entry.
@@ -204,7 +215,11 @@ class DetGemmAscendOp:
         """Apply a native [N,K] linear weight without materializing weight.T."""
         assert a.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16, "BF16 only"
         assert a.device.type == "npu" and weight.device.type == "npu", "Inputs must be on NPU"
-        return _DetLinearAscendFn.apply(a.contiguous(), weight.contiguous())
+        a = a.contiguous()
+        weight = weight.contiguous()
+        if not a.requires_grad and not weight.requires_grad:
+            return _C_npu.det_gemm_ascend_fwd_rhs_transposed(a, weight)
+        return _DetLinearAscendFn.apply(a, weight)
 
     def parameter_vjp_contributions_fp32(
         self, *, a: torch.Tensor, b: torch.Tensor, grad_output: torch.Tensor
