@@ -330,3 +330,29 @@ class TestAscendPrefixSharedAttentionShapes:
         q1 = q[:, :, 64:, :].contiguous()
         single = op(q1, k, v)
         assert torch.equal(ragged[:, :, 64:, :], single)
+
+    @pytest.mark.parametrize("skv", [1, 33, 63, 64, 130, 131, 1024])
+    def test_decode_row_bitwise_matches_block_row(self, skv):
+        # The Sq == 1 decode path packs 32 keys per QK pass, folds the key max
+        # as a tree and fuses the P@V halves; all three must stay bitwise
+        # identical to the same query row computed inside a full 64-row block
+        # (the general lane path), across exact/partial/remainder key counts.
+        dtype = torch.bfloat16
+        op = _get_op()
+        q1, k, v = _make_qkv(1, 2, 1, skv, dtype, seed=31)
+        single = op(q1, k, v)[0, 0, 0, :].clone()
+        q64, k64, v64 = _make_qkv(1, 2, 64, skv, dtype, seed=31)
+        q64[0, 0, 0, :] = q1[0, 0, 0, :]
+        k64[0, :, :] = k[0, :, :]
+        v64[0, :, :] = v[0, :, :]
+        block = op(q64, k64, v64)[0, 0, 0, :].clone()
+        assert torch.equal(single, block), f"decode row drift at skv={skv}"
+
+    def test_decode_repeated_runs_100_deterministic(self):
+        # Raw-bit determinism of the Sq == 1 path over a long, multi-tile cache.
+        dtype = torch.bfloat16
+        op = _get_op()
+        q, k, v = _make_qkv(2, 4, 1, 1024, dtype, seed=17)
+        first = op(q, k, v)
+        for _ in range(100):
+            assert torch.equal(first, op(q, k, v))
