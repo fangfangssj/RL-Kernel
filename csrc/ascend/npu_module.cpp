@@ -63,6 +63,8 @@ torch::Tensor silu_ascend_backward(torch::Tensor grad, torch::Tensor x);
 torch::Tensor det_gemm_ascend_fwd(torch::Tensor a, torch::Tensor b);
 torch::Tensor det_gemm_ascend_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt);
 torch::Tensor det_gemm_ascend_fwd_fp32(torch::Tensor a, torch::Tensor b);
+// TEMPORARY debug entry (removed before the final commit).
+std::vector<torch::Tensor> det_gemm_ascend_fwd_debug(torch::Tensor a, torch::Tensor b);
 torch::Tensor det_gemm_ascend_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_ascend_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_ascend_db_transposed(torch::Tensor a, torch::Tensor dc);
@@ -82,6 +84,7 @@ torch::Tensor det_gemm_proto_dispatch(torch::Tensor a,
                                      int64_t mmadK, int64_t quant, int64_t aMode,
                                      int64_t pm, int64_t pn, int64_t pk);
 torch::Tensor det_gemm_proto2_dispatch(torch::Tensor a, torch::Tensor b, int64_t mode);
+torch::Tensor det_gemm_sync_probe_dispatch(torch::Tensor prog, int64_t mode, int64_t rounds, int64_t blocks);
 
 int64_t deterministic_collective_create(
     torch::Tensor staging, int64_t world_size, int64_t rank);
@@ -161,6 +164,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     // TEMPORARY: det_gemm Cube-path prototype (removed before the final commit).
     m.def("det_gemm_proto", &det_gemm_proto_dispatch, "det_gemm Cube prototype");
     m.def("det_gemm_proto2", &det_gemm_proto2_dispatch, "det_gemm Cube stage microbench");
+    m.def("det_gemm_sync_probe", &det_gemm_sync_probe_dispatch, "det_gemm cross-core sync probe");
+    m.def("det_gemm_ascend_fwd_debug", &det_gemm_ascend_fwd_debug, "det_gemm fwd + leaf scratch (debug)");
     m.def("det_gemm_ascend_fwd_rhs_transposed",
           &det_gemm_ascend_fwd_rhs_transposed,
           "Batch-invariant deterministic GEMM with physical [N,K] rhs (Ascend C)");
