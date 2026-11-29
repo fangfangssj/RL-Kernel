@@ -71,6 +71,18 @@ torch::Tensor rmsnorm_ascend_forward(torch::Tensor x,
                                      torch::Tensor weight,
                                      torch::Tensor rstd);
 
+// TEMPORARY: det_gemm Cube-path prototype (removed before the final commit).
+torch::Tensor det_gemm_proto_dispatch(torch::Tensor a,
+                                     torch::Tensor b,
+                                     int64_t mode,
+                                     int64_t aStart, int64_t aRepeat, int64_t aSrcStride,
+                                     int64_t aDstGap, int64_t aTrans,
+                                     int64_t bStart, int64_t bRepeat, int64_t bSrcStride,
+                                     int64_t bDstGap, int64_t bTrans,
+                                     int64_t mmadK, int64_t quant, int64_t aMode,
+                                     int64_t pm, int64_t pn, int64_t pk);
+torch::Tensor det_gemm_proto2_dispatch(torch::Tensor a, torch::Tensor b, int64_t mode);
+
 int64_t deterministic_collective_create(
     torch::Tensor staging, int64_t world_size, int64_t rank);
 void deterministic_collective_destroy(int64_t handle);
@@ -146,6 +158,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("det_gemm_ascend_fwd",
           &det_gemm_ascend_fwd,
           "Batch-invariant deterministic GEMM (Ascend C forward, bf16)");
+    // TEMPORARY: det_gemm Cube-path prototype (removed before the final commit).
+    m.def("det_gemm_proto", &det_gemm_proto_dispatch, "det_gemm Cube prototype");
+    m.def("det_gemm_proto2", &det_gemm_proto2_dispatch, "det_gemm Cube stage microbench");
     m.def("det_gemm_ascend_fwd_rhs_transposed",
           &det_gemm_ascend_fwd_rhs_transposed,
           "Batch-invariant deterministic GEMM with physical [N,K] rhs (Ascend C)");
