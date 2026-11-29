@@ -63,6 +63,7 @@ torch::Tensor silu_ascend_backward(torch::Tensor grad, torch::Tensor x);
 torch::Tensor det_gemm_ascend_fwd(torch::Tensor a, torch::Tensor b);
 torch::Tensor det_gemm_ascend_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt);
 torch::Tensor det_gemm_ascend_fwd_fp32(torch::Tensor a, torch::Tensor b);
+torch::Tensor det_gemm_ascend_fwd_accum_bf16(torch::Tensor a, torch::Tensor b);
 torch::Tensor det_gemm_ascend_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_ascend_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_ascend_db_transposed(torch::Tensor a, torch::Tensor dc);
@@ -153,6 +154,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("det_gemm_ascend_fwd_fp32",
           &det_gemm_ascend_fwd_fp32,
           "Batch-invariant deterministic GEMM with FP32 output (Ascend C)");
+    m.def("det_gemm_ascend_fwd_accum_bf16",
+          &det_gemm_ascend_fwd_accum_bf16,
+          "Deterministic FP32-accumulation GEMM (Ascend C, backward VJP)");
     m.def("det_gemm_ascend_da",
           &det_gemm_ascend_da,
           "Batch-invariant deterministic GEMM input gradient dA = dC @ B^T (Ascend C)");

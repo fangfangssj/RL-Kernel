@@ -54,29 +54,28 @@ class _DetGemmAscendFn(Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out):
-        # FP32-accumulation rowwise backward (the canonical row-fold VJP).
-        # The BF16 mid-split tree grads round at every node, which the
-        # gradient-accuracy judgment compares against unrounded FP32
-        # reference grads (a structural 2.0-4.0 residual at near-cancellation
-        # outputs); the rowwise kernels reduce each output row in one fixed
-        # per-row order with FP32 accumulation, so the gradients are both
-        # batch-invariant and ULP-close to the FP32 reference.
+        # Canonical FP32-accumulation backward VJP. The BF16 mid-split tree
+        # grads round at every node, which the gradient-accuracy judgment
+        # compares against unrounded FP32 reference grads (a structural
+        # 2.0-4.0 residual at near-cancellation outputs); the Cube kernel's
+        # accumulate mode reduces the whole K in FP32 (ascending 32-K groups)
+        # with a single final BF16 rounding, so the gradients are both
+        # batch-invariant and ULP-close to the FP32 reference without any
+        # leaf staging traffic.
         a, b = ctx.saved_tensors
-        grad_fp32 = grad_out.contiguous().float()
+        g = grad_out.contiguous()
+        if g.dtype != torch.bfloat16:
+            g = g.to(torch.bfloat16)
         da = (
-            _rowwise_fp32(grad_fp32, b.float().t().contiguous()).to(a.dtype)
-            if ctx.needs_input_grad[0]
-            else None
+            _accum_bf16(g, b.t().contiguous()) if ctx.needs_input_grad[0] else None
         )
         db = (
-            _rowwise_fp32(a.float().t().contiguous(), grad_fp32).to(b.dtype)
-            if ctx.needs_input_grad[1]
-            else None
+            _accum_bf16(a.t().contiguous(), g) if ctx.needs_input_grad[1] else None
         )
         record_backward(
             "det_gemm",
-            kernel_id="rl_engine._C_npu.det_gemm_rowwise_ascend_fwd_fp32",
-            impl="ascend_rowwise_fp32_accum_det_gemm",
+            kernel_id="rl_engine._C_npu.det_gemm_ascend_fwd_accum_bf16",
+            impl="ascend_cube_fp32_accum_det_gemm",
             family="ascend",
         )
         return da, db, None
@@ -111,6 +110,16 @@ class _DetLinearAscendFn(Function):
             family="ascend",
         )
         return da, dweight
+
+
+def _accum_bf16(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Deterministic FP32-accumulation GEMM on the Cube (BF16 in/out)."""
+    if not hasattr(_C_npu, "det_gemm_ascend_fwd_accum_bf16"):
+        raise RuntimeError(
+            "FP32-accumulation deterministic GEMM requires a rebuilt Ascend extension; "
+            "rebuild with KERNEL_ALIGN_FORCE_ASCEND=1 on an Ascend NPU host"
+        )
+    return _C_npu.det_gemm_ascend_fwd_accum_bf16(a.contiguous(), b.contiguous())
 
 
 def _rowwise_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
