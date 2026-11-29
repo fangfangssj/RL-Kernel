@@ -115,6 +115,12 @@ class TestAscendDetGemmCorrectness:
             (2, 32, 129),  # N=129 partial last tile
             (2, 32, 257),  # N=257 three tiles, partial last tile
             (1, 32768, 32),  # R=32768 max contract depth
+            # Real Qwen-family tile shapes and ragged K/N boundaries.
+            (1, 4096, 4096),  # single-row M=1, Qwen hidden size
+            (128, 4096, 5120),  # Qwen2.5-7B mlp/gate projection dims
+            (2, 63, 31),  # K=63, N=31: both non-multiples of 32
+            (3, 33, 1),  # N=1 single-column tile
+            (5, 129, 96),  # K=129 (tail leaf > 16), 96-row tile boundary
         ],
     )
     def test_forward_matches_tree_reference(self, shape):
@@ -216,6 +222,31 @@ class TestAscendDetGemmInvariance:
         big.requires_grad_(True)
         op(big, b).sum().backward()
         assert torch.equal(g1[0], big.grad[0])
+
+    def test_forward_determinism_100_runs(self):
+        # Same input 100 times -> raw-bit identical output (PROTOCOL §4.2).
+        op = _get_op()
+        m, k, n = 64, 1024, 1024
+        a, b = _rand(m, k, seed=21), _rand(k, n, seed=22)
+        first = op(a, b)
+        for _ in range(99):
+            assert torch.equal(op(a, b), first)
+        # A different seed produces a different (still deterministic) result.
+        a2, b2 = _rand(m, k, seed=23), _rand(k, n, seed=24)
+        g1 = op(a2, b2)
+        for _ in range(9):
+            assert torch.equal(op(a2, b2), g1)
+
+    def test_forward_multi_seed_batch_invariance(self):
+        # Batch invariance must hold for every random draw, not just seed 0.
+        op = _get_op()
+        for seed in range(4):
+            a1 = _rand(1, 2048, seed=100 + seed)
+            b = _rand(2048, 2048, seed=200 + seed)
+            one = op(a1, b)
+            big = torch.cat([a1, _rand(63, 2048, seed=300 + seed)], dim=0)
+            full = op(big, b)
+            assert torch.equal(one[0], full[0])
 
     def test_tp2_contiguous_k_shards_match_full_bitwise(self):
         # The GEMM tree and the TP collective rank tree must be the same graph:
