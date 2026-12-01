@@ -325,3 +325,90 @@ class TestAscendDetGemmBackward:
         actual = _C_npu.det_gemm_ascend_da(dc, b)
 
         assert torch.equal(actual, expected)
+
+
+# ---------------------------------------------------------------------------
+# Path regressions: multi-tile launches, FP32 accumulation, and the Qwen3
+# vocabulary width (nd2nz source-stride limit).
+# ---------------------------------------------------------------------------
+
+
+@requires_ascend
+class TestAscendDetGemmPathRegressions:
+    @pytest.mark.parametrize("shape", [(256, 512, 1024), (192, 96, 512)])
+    def test_forward_fp32_multi_tile(self, shape):
+        # > 20 output tiles so the per-block item striding loops more than once.
+        m, k, n = shape
+        op = _get_op()
+        a, b = _rand(m, k, seed=31), _rand(k, n, seed=32)
+        out = op.forward_fp32(a, b)
+        ref = _k_tree_gemm(a, b)
+        assert out.dtype == torch.float32
+        assert tuple(out.shape) == (m, n)
+        torch.testing.assert_close(out, ref.float(), atol=_ATOL, rtol=_RTOL)
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            (256, 512, 512),  # multi-tile, R > 128
+            (31, 70, 65),  # ragged tail
+            (1, 129, 31),  # single row, tail leaf + tail column tile
+        ],
+    )
+    def test_accum_fp32_matches_single_rounding_reference(self, shape):
+        from rl_engine.backends.ascend.gemm.det_gemm import _C_npu
+
+        m, k, n = shape
+        a, b = _rand(m, k, seed=33), _rand(k, n, seed=34)
+        out = _C_npu.det_gemm_ascend_fwd_accum_bf16(a, b)
+        # The accumulate path reduces all of K in FP32 and rounds once.
+        ref = (a.float() @ b.float()).to(torch.bfloat16)
+        assert tuple(out.shape) == (m, n)
+        assert out.dtype == torch.bfloat16
+        torch.testing.assert_close(out.float(), ref.float(), atol=_ATOL, rtol=_RTOL)
+        # Same inputs, same bits -- repeated 25 times.
+        first = out
+        for _ in range(24):
+            assert torch.equal(_C_npu.det_gemm_ascend_fwd_accum_bf16(a, b), first)
+
+    def test_linear_backward_handles_qwen_vocabulary_width(self):
+        from rl_engine.backends.ascend.gemm.det_gemm import _DetLinearAscendFn
+
+        # The reduction (input gradient) and the output width (weight gradient)
+        # both exceed the 65535 nd2nz source stride; the host entries must split
+        # them and still return the exact BF16 gradient.
+        tokens, vocab_size, hidden_size = 1, 151936, 16
+        a = _rand(tokens, hidden_size, seed=35).requires_grad_(True)
+        weight = _rand(vocab_size, hidden_size, seed=36).requires_grad_(True)
+        grad_out = _rand(tokens, vocab_size, seed=37)
+
+        _DetLinearAscendFn.apply(a, weight).backward(grad_out)
+
+        expected_da = (grad_out.float() @ weight.detach().float()).to(torch.bfloat16)
+        expected_dweight = (grad_out.float().t() @ a.detach().float()).to(torch.bfloat16)
+        assert tuple(a.grad.shape) == (tokens, hidden_size)
+        assert tuple(weight.grad.shape) == (vocab_size, hidden_size)
+        torch.testing.assert_close(a.grad.float(), expected_da.float(), atol=_ATOL, rtol=_RTOL)
+        torch.testing.assert_close(
+            weight.grad.float(), expected_dweight.float(), atol=_ATOL, rtol=_RTOL
+        )
+
+    def test_forward_width_beyond_nd2nz_stride_is_rejected(self):
+        # A [R, N] rhs with N past the 16-bit nd2nz source stride used to be
+        # silently truncated; it must now fail loudly.
+        op = _get_op()
+        a, b = _rand(1, 64, seed=38), _rand(64, 70000, seed=39)
+        try:
+            op(a, b)
+        except RuntimeError as err:
+            assert "nd2nz" in str(err)
+        else:
+            pytest.skip("architecture has 32-bit nd2nz strides; no limit to enforce")
+
+    def test_empty_m_returns_empty_tensor(self):
+        # M == 0 must return the properly shaped empty tensor, not an error.
+        op = _get_op()
+        a, b = _rand(0, 32, seed=40), _rand(32, 16, seed=41)
+        out = op(a, b)
+        assert tuple(out.shape) == (0, 16)
+        assert out.numel() == 0

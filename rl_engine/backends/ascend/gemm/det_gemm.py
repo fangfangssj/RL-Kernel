@@ -37,6 +37,7 @@ _REQUIRED = (
     "det_gemm_ascend_fwd",
     "det_gemm_ascend_fwd_rhs_transposed",
     "det_gemm_ascend_fwd_fp32",
+    "det_gemm_ascend_fwd_accum_bf16",
     "det_gemm_ascend_da",
     "det_gemm_ascend_db",
     "det_gemm_ascend_db_transposed",
@@ -95,18 +96,25 @@ class _DetLinearAscendFn(Function):
         if grad_out.dtype != torch.bfloat16:
             grad_out = grad_out.to(torch.bfloat16)
         # weight is physical [N,K]: reading it as logical [K'=N, N'=K] yields
-        # dA = dC @ weight, the same trick the CUDA linear backward uses.
-        da = _C_npu.det_gemm_ascend_fwd(grad_out, weight) if ctx.needs_input_grad[0] else None
+        # dA = dC @ weight, the same trick the CUDA linear backward uses. The
+        # reduction is over the feature/vocabulary axis, which easily exceeds
+        # the 32768-step BF16-tree limit (Qwen3 LM head: N = 151936), so use
+        # the Cube FP32-accumulation VJP like _DetGemmAscendFn.backward. The
+        # kernel entry splits oversized reductions itself.
+        da = _accum_bf16(grad_out, weight) if ctx.needs_input_grad[0] else None
+        # dB = A^T @ dC; det_gemm_ascend_db_transposed chunks a vocabulary
+        # wider than the nd2nz stride limit and keeps the canonical [N,K]
+        # layout.
         dweight = (
             _C_npu.det_gemm_ascend_db_transposed(a, grad_out) if ctx.needs_input_grad[1] else None
         )
         record_backward(
             "det_gemm",
             kernel_id=(
-                "rl_engine._C_npu.det_gemm_ascend_fwd+"
+                "rl_engine._C_npu.det_gemm_ascend_fwd_accum_bf16+"
                 "rl_engine._C_npu.det_gemm_ascend_db_transposed"
             ),
-            impl="ascend_det_gemm_linear",
+            impl="ascend_det_gemm_linear_fp32_accum",
             family="ascend",
         )
         return da, dweight

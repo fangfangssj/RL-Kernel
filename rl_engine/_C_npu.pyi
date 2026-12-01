@@ -84,6 +84,10 @@ def det_gemm_ascend_fwd_fp32(
     a: torch.Tensor,
     b: torch.Tensor,
 ) -> torch.Tensor: ...
+def det_gemm_ascend_fwd_accum_bf16(
+    a: torch.Tensor,
+    b: torch.Tensor,
+) -> torch.Tensor: ...
 def det_gemm_ascend_da(
     dc: torch.Tensor,
     b: torch.Tensor,

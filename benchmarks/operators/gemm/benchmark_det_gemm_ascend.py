@@ -79,6 +79,9 @@ def main() -> int:
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
+    # The benchmark hardcodes DEV; make it the current device so a non-default
+    # NPU does not silently run (and measure) elsewhere.
+    torch.npu.set_device(DEV)
     op = DetGemmAscendOp()
     impls = ["rl", "native"] if args.impl == "both" else [args.impl]
     names = args.shape or ["qkv"]
@@ -97,16 +100,17 @@ def main() -> int:
                     else:
                         fn = lambda: torch.matmul(a, b)  # noqa: E731
                 else:
+                    # Time the backward kernels only: build the graph, operand
+                    # copies, and gradient tensor once, then re-run autograd
+                    # with retain_graph inside the event window. Otherwise the
+                    # randn + two clones + forward dominate the measurement.
+                    a2 = a.detach().clone().requires_grad_(True)
+                    b2 = b.detach().clone().requires_grad_(True)
+                    g = torch.randn(m, n, device=DEV, dtype=torch.bfloat16)
+                    out = op(a2, b2) if impl == "rl" else torch.matmul(a2, b2)
 
-                    def fn(impl=impl):
-                        a2 = a.detach().clone().requires_grad_(True)
-                        b2 = b.detach().clone().requires_grad_(True)
-                        g = torch.randn(m, n, device=DEV, dtype=torch.bfloat16)
-                        if impl == "rl":
-                            op(a2, b2).backward(g)
-                        else:
-                            torch.matmul(a2, b2).backward(g)
-                        return a2.grad, b2.grad
+                    def fn(out=out, a2=a2, b2=b2, g=g):
+                        return torch.autograd.grad(out, (a2, b2), (g,), retain_graph=True)
 
                 label = f"{name}:{impl}:{mode}"
                 p50, p95, rounds = time_device(fn, args.warmup, args.iters, args.rounds)
