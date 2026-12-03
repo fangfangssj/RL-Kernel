@@ -26,7 +26,7 @@ def deterministic_attention_ascend(
     v: torch.Tensor,
     causal: bool,
     scale: float,
-    key_padding_mask: torch.Tensor | None,
+    key_padding_mask: torch.Tensor | None = ...,
     outFp32: bool = ...,
 ) -> list[torch.Tensor]: ...
 def deterministic_attention_backward_ascend(
@@ -36,7 +36,7 @@ def deterministic_attention_backward_ascend(
     v: torch.Tensor,
     causal: bool,
     scale: float,
-    key_padding_mask: torch.Tensor | None,
+    key_padding_mask: torch.Tensor | None = ...,
 ) -> list[torch.Tensor]: ...
 def prefix_shared_attention_ascend(
     q: torch.Tensor,

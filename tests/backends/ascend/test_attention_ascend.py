@@ -375,6 +375,72 @@ class TestAscendAttentionGradientDeterminism:
         dq, _, _ = _grads(op, big_q, big_k, big_v, big_go)
         assert torch.equal(dq[0, 0, 0], dq_s[0, 0, 0])
 
+    def test_grad_launch2_striding(self):
+        # Launch 2 (keys) tasks = B * Hkv * ceil(Skv / 64) * nblk, with
+        # nblk = min(16, Sq) = 16 here. B=8, Hkv=4, Skv=256 -> 8*4*4*16 = 2048
+        # tasks > MAX_BLOCKS (512) and mergeBlocks (512), so both the key-tile
+        # and merge launches grid-stride. The B=1 reference has 256/128 tasks.
+        # Batch 0's dK/dV depend only on batch 0's tasks, so they must stay
+        # bitwise identical.
+        dtype = torch.bfloat16
+        op = _get_op()
+        small_q, small_k, small_v = _make_qkv(1, 8, 4, 128, 256, dtype, seed=61)
+        gg = torch.Generator(device="cpu").manual_seed(67)
+        small_go = torch.randn(1, 8, 128, _D, dtype=dtype, generator=gg).to("npu")
+        dq_s, dk_s, dv_s = _grads(op, small_q, small_k, small_v, small_go, causal=True)
+        big_q, big_k, big_v = _make_qkv(8, 8, 4, 128, 256, dtype, seed=61)
+        big_go = torch.randn(8, 8, 128, _D, dtype=dtype, generator=gg).to("npu")
+        big_q[0] = small_q[0]
+        big_k[0] = small_k[0]
+        big_v[0] = small_v[0]
+        big_go[0] = small_go[0]
+        dq, dk, dv = _grads(op, big_q, big_k, big_v, big_go, causal=True)
+        assert torch.equal(dq[0], dq_s[0])
+        assert torch.equal(dk[0], dk_s[0])
+        assert torch.equal(dv[0], dv_s[0])
+
+    def test_grad_launch3_striding(self):
+        # Launch 3 (merge) tasks = B * Hkv * ceil(Skv / 64); nblk is 1 for
+        # Sq=1. B=8, Hkv=8, Skv=576 -> 8*8*9 = 576 tasks > 512, while the
+        # B=1 reference has 72. MergeKeyTile folds the same per-tile partials
+        # in the same order regardless of which block owns a task.
+        dtype = torch.bfloat16
+        op = _get_op()
+        small_q, small_k, small_v = _make_qkv(1, 8, 8, 1, 576, dtype, seed=71)
+        gg = torch.Generator(device="cpu").manual_seed(77)
+        small_go = torch.randn(1, 8, 1, _D, dtype=dtype, generator=gg).to("npu")
+        dq_s, dk_s, dv_s = _grads(op, small_q, small_k, small_v, small_go, causal=True)
+        big_q, big_k, big_v = _make_qkv(8, 8, 8, 1, 576, dtype, seed=71)
+        big_go = torch.randn(8, 8, 1, _D, dtype=dtype, generator=gg).to("npu")
+        big_q[0] = small_q[0]
+        big_k[0] = small_k[0]
+        big_v[0] = small_v[0]
+        big_go[0] = small_go[0]
+        dq, dk, dv = _grads(op, big_q, big_k, big_v, big_go, causal=True)
+        assert torch.equal(dq[0], dq_s[0])
+        assert torch.equal(dk[0], dk_s[0])
+        assert torch.equal(dv[0], dv_s[0])
+
+    def test_masked_v_inf_nan_keeps_grads_finite(self):
+        # A masked-out key's V may hold +Inf/NaN. Masking dot = dO.V by
+        # multiplying with keep would turn 0 * Inf into NaN, which then makes
+        # dS = P * (dot - rowSumNorm) NaN and each `dj != 0` Axpy write NaN
+        # into dQ and dK. The kernel must overwrite masked dot lanes with 0.
+        dtype = torch.bfloat16
+        op = _get_op()
+        q, k, v = _make_qkv(1, 4, 2, 32, 96, dtype, seed=73)
+        mask = torch.ones(1, 96, dtype=torch.bool, device="npu")
+        mask[:, 64:] = False
+        v[:, :, 64:, :] = float("inf")
+        v[0, 0, 80, 3] = float("nan")
+        gg = torch.Generator(device="cpu").manual_seed(79)
+        go = torch.randn(1, 4, 32, _D, dtype=dtype, generator=gg).to("npu")
+        dq, dk, dv = _grads(op, q, k, v, go, causal=False, mask=mask)
+        for name, g in (("dq", dq), ("dk", dk), ("dv", dv)):
+            assert torch.isfinite(g).all(), f"{name} poisoned by masked V"
+        assert torch.equal(dk[:, :, 64:], torch.zeros_like(dk[:, :, 64:]))
+        assert torch.equal(dv[:, :, 64:], torch.zeros_like(dv[:, :, 64:]))
+
     def test_decode_grads(self):
         # Sq = 1 against a long key window.
         dtype = torch.bfloat16
