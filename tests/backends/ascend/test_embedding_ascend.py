@@ -453,10 +453,21 @@ class TestAscendEmbeddingRealShapes:
 # ---------------------------------------------------------------------------
 
 
-def _dweight(ids, grad_out, vocab, hidden, weight_dtype):
+def _dweight(ids, grad_out, vocab, hidden, weight_dtype, core_num=40):
     from rl_engine import _C_npu
 
-    return _C_npu.embedding_ascend_dweight(ids, grad_out, vocab, hidden, weight_dtype, 40)
+    return _C_npu.embedding_ascend_dweight(
+        ids, grad_out, vocab, hidden, weight_dtype, core_num
+    )
+
+
+def _second_npu_available() -> bool:
+    if not _npu_available():
+        return False
+    try:
+        return torch.npu.device_count() >= 2
+    except Exception:  # pragma: no cover - property unavailable
+        return False
 
 
 @requires_ascend
@@ -577,6 +588,68 @@ class TestAscendEmbeddingMixedPrecisionAndViews:
         # (the NPU signbit kernel reports +0.0 for -0.0).
         assert bool(torch.signbit(want[3].cpu()).all())
         assert bool(torch.signbit(got[3].cpu()).all()), "reference keeps -0.0 here"
+
+    def test_meta_window_reload_single_core_hot_cold_mix(self):
+        """One core, 8192 groups: META_WINDOW=4096 forces a second reload.
+
+        groups_per_core = numGroups / blockNum = 8192 / 1 = 8192 > 4096.
+        id 0 is hot (count 9 -> maxCount 9); ids 1..8191 are cold (count 1,
+        so they take the ``count < maxCount`` +0 pass).
+        """
+        vocab, hidden = 8192, 64
+        token_ids = torch.cat(
+            [torch.zeros(8, dtype=torch.long), torch.arange(vocab, dtype=torch.long)]
+        ).to("npu")
+        grad_out = torch.randn(
+            token_ids.numel(), hidden, dtype=torch.bfloat16, device="npu"
+        )
+        got = _dweight(
+            token_ids, grad_out, vocab, hidden, torch.bfloat16, core_num=1
+        )
+        want = _grad_reference(
+            token_ids, grad_out, (vocab, hidden), torch.bfloat16
+        )
+        assert torch.equal(got, want)
+        assert int(got[0].count_nonzero()) > 0  # hot id accumulated
+        assert int(got[1].count_nonzero()) > 0  # cold id single row
+
+    def test_meta_window_reload_40_cores(self):
+        """40 cores, 200000 unique ids: 200000/40 = 5000 groups per core,
+        which exceeds META_WINDOW=4096 and forces the second reload."""
+        vocab, hidden = 200000, 64
+        token_ids = torch.arange(vocab, dtype=torch.long, device="npu")
+        grad_out = torch.randn(
+            vocab, hidden, dtype=torch.bfloat16, device="npu"
+        )
+        got = _dweight(token_ids, grad_out, vocab, hidden, torch.bfloat16, core_num=40)
+        want = _grad_reference(token_ids, grad_out, (vocab, hidden), torch.bfloat16)
+        assert torch.equal(got, want)
+
+    @pytest.mark.skipif(not _second_npu_available(), reason="needs two NPUs")
+    def test_second_device_forward_and_dweight(self):
+        """npu:1 tensors while the current device is npu:0 must launch on
+        npu:1 (DeviceGuard), not on the default device's stream."""
+        prev = torch.npu.current_device()
+        torch.npu.set_device(0)
+        try:
+            dev = torch.device("npu:1")
+            vocab, hidden = 64, 64
+            weight = torch.randn(vocab, hidden, device=dev)
+            token_ids = torch.tensor([0, 5, 5, vocab - 1], device=dev)
+            out = _get_op()(token_ids, weight)
+            assert out.device == dev and torch.equal(out, weight[token_ids])
+
+            grad_out = torch.randn(4, hidden, device=dev)
+            got = _dweight(token_ids, grad_out, vocab, hidden, torch.float32)
+            assert got.device == dev
+            assert torch.equal(
+                got,
+                _grad_reference(
+                    token_ids, grad_out, (vocab, hidden), torch.float32
+                ),
+            )
+        finally:
+            torch.npu.set_device(prev)
 
 
 # ---------------------------------------------------------------------------
