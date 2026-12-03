@@ -173,11 +173,15 @@ class DeterministicAttentionAscendOp:
     """
 
     def __init__(self) -> None:
-        if not _NPU_EXT_AVAILABLE or not hasattr(_C_npu, "deterministic_attention_ascend"):
+        if (
+            not _NPU_EXT_AVAILABLE
+            or not hasattr(_C_npu, "deterministic_attention_ascend")
+            or not hasattr(_C_npu, "deterministic_attention_backward_ascend")
+        ):
             raise RuntimeError(
-                "deterministic_attention_ascend is not compiled into the extension. "
-                "Rebuild with KERNEL_ALIGN_FORCE_ASCEND=1 on an Ascend NPU host: "
-                "'pip install -e .'"
+                "deterministic_attention_ascend / deterministic_attention_backward_ascend "
+                "are not compiled into the extension. Rebuild with "
+                "KERNEL_ALIGN_FORCE_ASCEND=1 on an Ascend NPU host: 'pip install -e .'"
             )
         logger.info(
             "Successfully linked to precompiled _C_npu.deterministic_attention_ascend kernel."

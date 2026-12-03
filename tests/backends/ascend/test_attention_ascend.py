@@ -358,7 +358,9 @@ class TestAscendAttentionGradientDeterminism:
     def test_grad_block_striding(self):
         # 2 * 8 * 128 = 2048 rows > MAX_BLOCKS (512) versus a one-row-per-block
         # run with the same row 0 content: dQ of row 0 must be bitwise equal.
-        dtype = torch.float16
+        # Must be bfloat16: the backward kernel is bf16-only, and float16 would
+        # silently take the PyTorch fallback (never exercising block striding).
+        dtype = torch.bfloat16
         op = _get_op()
         small_q, small_k, small_v = _make_qkv(1, 4, 2, 32, 32, dtype, seed=3)
         gg = torch.Generator(device="cpu").manual_seed(31)
@@ -445,3 +447,31 @@ class TestAscendAttentionPaddingInvariance:
         assert torch.equal(dq_p, dq_s)
         assert torch.equal(dk_p[:, :, pad:], dk_s)
         assert torch.equal(dv_p[:, :, pad:], dv_s)
+
+    def test_right_padding_across_key_tile_boundary_bitwise(self):
+        # Regression: Hkv=8 with Skv padded from 128 to 192 makes
+        # Hkv * ceil(Skv/64) = 16 -> 24. The host used to size the query-block
+        # split (nblk/qb) from that product, so the dV/dK fp32 partial-sum
+        # grouping changed even though keys 0..127 are identical -- dK/dV
+        # drifted despite the keyBegin anchoring. The split now depends only
+        # on Sq, so appending a fully-masked 64-key tile is bit-exact.
+        dtype = torch.bfloat16
+        op = _get_op()
+        q, k, v = _make_qkv(1, 16, 8, 128, 192, dtype, seed=53)
+        gg = torch.Generator(device="cpu").manual_seed(59)
+        go = torch.randn(1, 16, 128, _D, dtype=dtype, generator=gg).to("npu")
+        mask = torch.ones(1, 192, dtype=torch.bool, device="npu")
+        mask[:, 128:] = False
+
+        dq_p, dk_p, dv_p = _grads(op, q, k, v, go, causal=False, mask=mask)
+        q2 = q.clone()
+        k2 = k[:, :, :128].contiguous()
+        v2 = v[:, :, :128].contiguous()
+        dq_s, dk_s, dv_s = _grads(op, q2, k2, v2, go, causal=False)
+
+        assert torch.equal(dq_p, dq_s)
+        assert torch.equal(dk_p[:, :, :128], dk_s)
+        assert torch.equal(dv_p[:, :, :128], dv_s)
+        # The masked tail receives exactly zero gradient.
+        assert torch.equal(dk_p[:, :, 128:], torch.zeros_like(dk_p[:, :, 128:]))
+        assert torch.equal(dv_p[:, :, 128:], torch.zeros_like(dv_p[:, :, 128:]))
