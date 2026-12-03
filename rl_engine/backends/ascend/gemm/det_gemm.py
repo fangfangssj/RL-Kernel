@@ -38,9 +38,11 @@ _REQUIRED = (
     "det_gemm_ascend_fwd_rhs_transposed",
     "det_gemm_ascend_fwd_fp32",
     "det_gemm_ascend_fwd_accum_bf16",
+    "det_gemm_ascend_fwd_accum_fp32",
     "det_gemm_ascend_da",
     "det_gemm_ascend_db",
     "det_gemm_ascend_db_transposed",
+    "det_gemm_ascend_db_transposed_accum",
 )
 
 
@@ -102,19 +104,22 @@ class _DetLinearAscendFn(Function):
         # the Cube FP32-accumulation VJP like _DetGemmAscendFn.backward. The
         # kernel entry splits oversized reductions itself.
         da = _accum_bf16(grad_out, weight) if ctx.needs_input_grad[0] else None
-        # dB = A^T @ dC; det_gemm_ascend_db_transposed chunks a vocabulary
-        # wider than the nd2nz stride limit and keeps the canonical [N,K]
-        # layout.
+        # dB = A^T @ dC through the same Cube FP32-accumulation kernel (not the
+        # BF16 leaf tree): the entry sums oversized token reductions in FP32,
+        # chunks a vocabulary wider than the nd2nz stride by output column, and
+        # keeps the canonical [N,K] layout with one final BF16 rounding.
         dweight = (
-            _C_npu.det_gemm_ascend_db_transposed(a, grad_out) if ctx.needs_input_grad[1] else None
+            _C_npu.det_gemm_ascend_db_transposed_accum(a, grad_out)
+            if ctx.needs_input_grad[1]
+            else None
         )
         record_backward(
             "det_gemm",
             kernel_id=(
                 "rl_engine._C_npu.det_gemm_ascend_fwd_accum_bf16+"
-                "rl_engine._C_npu.det_gemm_ascend_db_transposed"
+                "rl_engine._C_npu.det_gemm_ascend_db_transposed_accum"
             ),
-            impl="ascend_det_gemm_linear_fp32_accum",
+            impl="ascend_det_gemm_linear_cube_fp32_accum",
             family="ascend",
         )
         return da, dweight
