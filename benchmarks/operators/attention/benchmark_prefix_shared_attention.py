@@ -184,11 +184,19 @@ def main():
         rl95 = r["rl"]["p95_ms"]
         nat = r.get("native", {})
         nat50 = nat.get("p50_ms")
-        speed = f"{nat50 / rl50:6.2f}x" if nat50 else "  N/A"
+        if nat50:
+            native_part = (
+                f"native p50={nat50:9.4f} p95={nat.get('p95_ms', 0.0):9.4f} ms"
+            )
+            speed = f"{nat50 / rl50:6.2f}x"
+        else:
+            # --no-native (or a failed native dispatch): no timing to report.
+            native_part = "native p50=      N/A p95=      N/A ms"
+            speed = "  N/A"
         print(
             f"{shape['label']:<32} rl p50={rl50:9.4f} p95={rl95:9.4f} ms "
             f"(sync p50={r['rl_sync']['p50_ms']:9.4f}) | "
-            f"native p50={nat50:9.4f} p95={nat.get('p95_ms', 0.0):9.4f} ms | {speed} | "
+            f"{native_part} | {speed} | "
             f"err={r['max_abs_err']:.5f} | peak={r['peak_alloc_mb']:8.2f} MB",
             flush=True,
         )

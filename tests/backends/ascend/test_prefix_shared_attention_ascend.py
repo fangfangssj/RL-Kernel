@@ -179,10 +179,11 @@ class TestAscendPrefixSharedAttentionBatchInvariance:
             assert torch.equal(baseline, out[0, 0, pos, :]), f"drift at position={pos}"
 
     def test_block_striding(self):
-        # The strided run below has 8 * 16 * (320/64) = 640 work items >
-        # MAX_BLOCKS (512), so items are strided across blocks; numerics must
-        # not depend on block assignment. The 1-item run and the strided run
-        # must give the bitwise-identical rows for the same content.
+        # The strided run below has 8 * 16 * (320/64) = 640 work items, far
+        # more than the vector-core block count (40 on 910B, queried from the
+        # device), so items are strided across blocks; numerics must not
+        # depend on block assignment. The 1-item run and the strided run must
+        # give the bitwise-identical rows for the same content.
         dtype = torch.bfloat16
         op = _get_op()
         small_q, small_k, small_v = _make_qkv(1, 1, 64, 64, dtype, seed=3)
@@ -247,6 +248,38 @@ class TestAscendPrefixSharedAttentionValidation:
         with pytest.raises(ValueError, match="key length mismatch"):
             op(q, k, v)
 
+    def test_rejects_zero_query_len(self):
+        op = _get_op()
+        q = torch.randn(1, 4, 0, 128, device="npu", dtype=torch.bfloat16)
+        k = torch.randn(1, 32, 128, device="npu", dtype=torch.bfloat16)
+        v = torch.randn(1, 32, 128, device="npu", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="must be positive"):
+            op(q, k, v)
+
+    def test_rejects_zero_kv_len(self):
+        op = _get_op()
+        q = torch.randn(1, 4, 4, 128, device="npu", dtype=torch.bfloat16)
+        k = torch.randn(1, 0, 128, device="npu", dtype=torch.bfloat16)
+        v = torch.randn(1, 0, 128, device="npu", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="must be positive"):
+            op(q, k, v)
+
+    def test_rejects_zero_groups(self):
+        op = _get_op()
+        q = torch.randn(1, 0, 4, 128, device="npu", dtype=torch.bfloat16)
+        k = torch.randn(1, 32, 128, device="npu", dtype=torch.bfloat16)
+        v = torch.randn(1, 32, 128, device="npu", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="G must be positive"):
+            op(q, k, v)
+
+    def test_rejects_cpu_tensors(self):
+        op = _get_op()
+        q = torch.randn(1, 4, 4, 128, dtype=torch.bfloat16)
+        k = torch.randn(1, 32, 128, dtype=torch.bfloat16)
+        v = torch.randn(1, 32, 128, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="must be NPU tensors"):
+            op(q, k, v)
+
 
 # ---------------------------------------------------------------------------
 # Shape sweep: real Qwen-ish shapes, unaligned lengths, boundaries, seeds
@@ -296,29 +329,102 @@ class TestAscendPrefixSharedAttentionShapes:
             again = op(q, k, v)
             assert torch.equal(first, again)
 
-    def test_kv_length_invariance(self):
-        # Appending keys only changes which keys a row sees; the rows' outputs
-        # for a fixed key prefix must stay bitwise identical when Skv grows in
-        # whole tiles and the added keys are duplicated far-away tokens that
-        # cannot win the softmax (identical to the last existing key).
+    def test_kv_growth_dead_tail_bitwise_stable(self):
+        # Growing the cache by one whole tile of keys whose scores are so low
+        # that exp(score - rowMax) underflows to exactly 0 must leave every
+        # output bit unchanged: the tile max never wins, rescale is exp(0) = 1,
+        # and the P@V update adds 0 * v. This is the KV-growth invariance the
+        # kernel promises (a new far-away tile is numerically inert), and it
+        # must hold bitwise, not just within tolerance.
         dtype = torch.bfloat16
         op = _get_op()
         q, k, v = _make_qkv(1, 2, 64, 128, dtype, seed=13)
+        q = q.abs()  # keep every q.k dot with the -1e4 tail strongly negative
         base = op(q, k, v)
-        # Grow the cache with copies of the final key/value: softmax mass is
-        # unchanged in aggregate only if duplicated, so compare a fresh run
-        # against itself across repeated executions (bit stability of tiles).
-        k2 = torch.cat([k, k[:, -1:, :].expand(-1, 64, -1)], dim=1).contiguous()
-        v2 = torch.cat([v, v[:, -1:, :].expand(-1, 64, -1)], dim=1).contiguous()
+        # q is >= 0 elementwise, so q . (-1e4 * ones) <= -1e4 * sum(q) is far
+        # below any live score: (score - rowMax) * SCALE underflows fp32 exp.
+        dead_k = torch.full((1, 64, _D), -1.0e4, dtype=dtype).to("npu")
+        dead_v = torch.randn(1, 64, _D, dtype=dtype).to("npu")
+        k2 = torch.cat([k, dead_k], dim=1).contiguous()
+        v2 = torch.cat([v, dead_v], dim=1).contiguous()
         grown = op(q, k2, v2)
+        assert torch.equal(base, grown)
         gold = _gold(q, k2, v2)
         assert torch.allclose(
             grown.float(), gold, atol=_ATOL[torch.bfloat16], rtol=_RTOL[torch.bfloat16]
         )
-        # The duplicated tail must not change the output bits of the original
-        # prefix computation only through the softmax normalisation, so just
-        # require the error against the reference to stay in tolerance.
-        assert base.shape == grown.shape
+
+    @pytest.mark.parametrize("sq", [2, 7, 9, 15, 16, 17, 31, 33, 63, 73])
+    @pytest.mark.parametrize("seed", [0, 5])
+    def test_query_block_tail_sweep(self, sq, seed):
+        # rowsR grows 8 -> 16 -> 32 -> 64 across these Sq values; 73 spans a
+        # full 64-row block plus a 9-row ragged tail, and every odd Sq leaves
+        # a partial lane count inside its width. All must match the fp32
+        # reference (the kernel keeps the per-row reduction order fixed).
+        dtype = torch.bfloat16
+        op = _get_op()
+        q, k, v = _make_qkv(1, 2, sq, 130, dtype, seed=seed)
+        out = op(q, k, v)
+        assert out.shape == (1, 2, sq, _D)
+        gold = _gold(q, k, v)
+        assert torch.allclose(
+            out.float(), gold, atol=_ATOL[torch.bfloat16], rtol=_RTOL[torch.bfloat16]
+        ), f"Sq={sq} seed={seed}"
+
+    @pytest.mark.parametrize("small,wide", [(2, 8), (7, 8), (9, 16), (15, 16),
+                                            (17, 32), (31, 32), (33, 64), (63, 64)])
+    def test_row_width_bucket_bitwise(self, small, wide):
+        # Every row's instruction stream depends only on how the live row
+        # count rounds up to a power of two (rowsR), so a row computed in a
+        # narrow block must be bitwise identical inside a block that rounds to
+        # the same rowsR. This covers rowsR = 8 / 16 / 32 / 64.
+        dtype = torch.bfloat16
+        op = _get_op()
+        q, k, v = _make_qkv(1, 2, wide, 130, dtype, seed=27)
+        narrow = op(q[:, :, :small, :].contiguous(), k, v)
+        full = op(q, k, v)
+        assert torch.equal(narrow, full[:, :, :small, :]), (
+            f"rowsR bucket drift for {small} vs {wide} rows"
+        )
+
+    def test_decode_multi_item_strided(self):
+        # Sq == 1 with bs * G = 4 * 16 = 64 items > the vector-core count (40),
+        # so each block runs the persistent item loop more than once. The same
+        # row must be bitwise identical to a single-item decode call that
+        # copies its q/k/v: block assignment must not leak into the bits.
+        dtype = torch.bfloat16
+        op = _get_op()
+        q1, k1, v1 = _make_qkv(1, 1, 1, 130, dtype, seed=41)
+        single = op(q1, k1, v1)[0, 0, 0, :].clone()
+        q, k, v = _make_qkv(4, 16, 1, 130, dtype, seed=41)
+        q[0, 0, 0, :] = q1[0, 0, 0, :]
+        k[0, :, :] = k1[0, :, :]
+        v[0, :, :] = v1[0, :, :]
+        out = op(q, k, v)
+        assert torch.equal(out[0, 0, 0, :], single)
+        gold = _gold(q, k, v)
+        assert torch.allclose(
+            out.float(), gold, atol=_ATOL[torch.bfloat16], rtol=_RTOL[torch.bfloat16]
+        )
+
+    def test_non_contiguous_inputs(self):
+        # The public op contiguifies its inputs, so strided views (a row slice
+        # of a larger q, a sliced k/v with a storage offset) must produce the
+        # exact same bits as the contiguous copies.
+        dtype = torch.bfloat16
+        op = _get_op()
+        q_pad, k_pad, v_pad = _make_qkv(2, 3, 67, 195, dtype, seed=51)
+        q = q_pad[:, :, 1:, :]          # non-contiguous on the Sq axis
+        k = k_pad[:, 2:132, :]          # non-contiguous view with offset
+        v = v_pad[:, 2:132, :]
+        assert not q.is_contiguous() and not k.is_contiguous() and not v.is_contiguous()
+        out = op(q, k, v)
+        ref = op(q.contiguous(), k.contiguous(), v.contiguous())
+        assert torch.equal(out, ref)
+        gold = _gold(q.contiguous(), k.contiguous(), v.contiguous())
+        assert torch.allclose(
+            out.float(), gold, atol=_ATOL[torch.bfloat16], rtol=_RTOL[torch.bfloat16]
+        )
 
     def test_row_block_tail_matches_full_block(self):
         # A query row's output is bitwise independent of how many rows share
