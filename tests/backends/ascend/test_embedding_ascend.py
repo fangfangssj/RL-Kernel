@@ -449,6 +449,182 @@ class TestAscendEmbeddingRealShapes:
 
 
 # ---------------------------------------------------------------------------
+# Mixed-precision forward_fp32 backward, int32 ids, views / storage offsets
+# ---------------------------------------------------------------------------
+
+
+def _dweight(ids, grad_out, vocab, hidden, weight_dtype):
+    from rl_engine import _C_npu
+
+    return _C_npu.embedding_ascend_dweight(ids, grad_out, vocab, hidden, weight_dtype, 40)
+
+
+@requires_ascend
+class TestAscendEmbeddingMixedPrecisionAndViews:
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("hidden", [128, 33])
+    def test_forward_fp32_backward_mixed_precision(self, dtype, hidden):
+        """forward_fp32 -> fp32 grad -> weight dtype follows the reference."""
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(71)
+        weight = torch.randn(64, hidden, dtype=dtype, generator=generator).to("npu")
+        token_ids = torch.tensor([0, 5, 63, 5, 0, 1], device="npu")
+        out = op.forward_fp32(token_ids, weight)
+        assert out.dtype == torch.float32
+        assert torch.equal(out, weight[token_ids].float())
+
+        grad_out = torch.randn(
+            token_ids.numel(), hidden, dtype=torch.float32, generator=generator
+        ).to("npu")
+        weight_g = weight.clone().requires_grad_(True)
+        op.forward_fp32(token_ids, weight_g).backward(grad_out)
+        assert torch.equal(
+            weight_g.grad, _grad_reference(token_ids, grad_out, weight.shape, dtype)
+        )
+
+    def test_int32_token_ids_backward(self):
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(72)
+        weight = torch.randn(64, 128, dtype=torch.float32, generator=generator).to("npu")
+        token_ids = torch.tensor([3, 3, 0, 9], device="npu", dtype=torch.int32)
+        grad_out = torch.randn(4, 128, dtype=torch.float32, generator=generator).to("npu")
+        weight_g = weight.clone().requires_grad_(True)
+        op(token_ids, weight_g).backward(grad_out)
+        assert torch.equal(
+            weight_g.grad, _grad_reference(token_ids, grad_out, weight.shape, torch.float32)
+        )
+
+    def test_non_32b_storage_offset_forward_and_backward(self):
+        """Contiguous views may have a storage_offset that breaks 32 B GM
+        alignment; the kernel must fall back to DataCopyPad on both sides."""
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(73)
+        vocab, hidden = 64, 64
+        # offset of one bf16 element = 2 B, definitely not a multiple of 32 B.
+        weight_base = torch.randn(
+            vocab * hidden + 1, dtype=torch.bfloat16, generator=generator
+        ).to("npu")
+        weight = weight_base[1:].view(vocab, hidden)
+        assert weight.is_contiguous() and weight.storage_offset() == 1
+        token_ids = torch.tensor([0, 5, vocab - 1, 5], device="npu")
+        assert torch.equal(op(token_ids, weight), weight[token_ids])
+
+        grad_base = torch.randn(
+            token_ids.numel() * hidden + 1, dtype=torch.bfloat16, generator=generator
+        ).to("npu")
+        grad_out = grad_base[1:].view(token_ids.numel(), hidden)
+        weight_g = weight.clone().requires_grad_(True)
+        op(token_ids, weight_g).backward(grad_out)
+        assert torch.equal(
+            weight_g.grad, _grad_reference(token_ids, grad_out, weight.shape, torch.bfloat16)
+        )
+
+    def test_non_contiguous_weight_and_ids(self):
+        op = _get_op()
+        generator = torch.Generator(device="cpu").manual_seed(74)
+        vocab, hidden = 64, 96
+        base = torch.randn(vocab, hidden * 2, dtype=torch.float32, generator=generator).to("npu")
+        weight = base[:, ::2]
+        assert not weight.is_contiguous()
+        ids_base = torch.tensor([1, 2, 3, 4, 5, 6], device="npu")
+        token_ids = ids_base[::2]
+        assert not token_ids.is_contiguous()
+        out = op(token_ids, weight)
+        assert torch.equal(out, weight[token_ids])
+        grad_out = torch.randn(3, hidden, dtype=torch.float32, generator=generator).to("npu")
+        assert torch.equal(
+            _dweight(token_ids, grad_out, vocab, hidden, torch.float32),
+            _grad_reference(token_ids, grad_out, (vocab, hidden), torch.float32),
+        )
+
+    def test_single_hot_id_16384_rows_multi_chunk(self):
+        """One id repeated 16384 times with hidden=12288 (3 dweight chunks)."""
+        generator = torch.Generator(device="cpu").manual_seed(75)
+        vocab, hidden = 256, 12288
+        weight = torch.randn(vocab, hidden, dtype=torch.bfloat16, generator=generator).to("npu")
+        token_ids = torch.full((16384,), 7, dtype=torch.long, device="npu")
+        out = _get_op()(token_ids, weight)
+        assert torch.equal(out, weight[7].expand_as(out))
+        grad_out = torch.randn(16384, hidden, dtype=torch.bfloat16, generator=generator).to("npu")
+        assert torch.equal(
+            _dweight(token_ids, grad_out, vocab, hidden, torch.bfloat16),
+            _grad_reference(token_ids, grad_out, (vocab, hidden), torch.bfloat16),
+        )
+
+    def test_rejects_unrepresentable_grad_dtype(self):
+        """bf16/fp16 grad rows into an fp32 table have no kernel and must be
+        rejected instead of silently writing narrow elements into a wide
+        buffer."""
+        ids = torch.tensor([0, 1, 1], device="npu")
+        grad = torch.randn(3, 32, dtype=torch.bfloat16, device="npu")
+        with pytest.raises(RuntimeError, match="grad_output dtype"):
+            _dweight(ids, grad, 16, 32, torch.float32)
+
+    def test_out_of_range_ids_do_not_inflate_max_count(self):
+        """Out-of-range ids are dropped before max_count in the reference, so
+        they must not add an extra +0 pass (which would flip -0.0 to +0.0)."""
+        vocab, hidden = 8, 32
+        ids = torch.tensor([3, 3, 9, 9, 9, -1], device="npu")
+        grad = torch.randn(6, hidden, dtype=torch.float32, device="npu")
+        # id 3's two rows sum to exact -0.0; the invalid id 9 group (count 3)
+        # is larger and used to inflate max_count to 3.
+        grad[0] = -0.0
+        grad[1] = -0.0
+        got = _dweight(ids, grad, vocab, hidden, torch.float32)
+        want = _grad_reference(ids, grad, (vocab, hidden), torch.float32)
+        assert torch.equal(got, want)
+        # torch.equal cannot tell -0.0 from +0.0; check the sign bit on CPU
+        # (the NPU signbit kernel reports +0.0 for -0.0).
+        assert bool(torch.signbit(want[3].cpu()).all())
+        assert bool(torch.signbit(got[3].cpu()).all()), "reference keeps -0.0 here"
+
+
+# ---------------------------------------------------------------------------
+# UB (192 KB) stress: the id/meta caches are sliding windows, not full spans
+# ---------------------------------------------------------------------------
+
+
+@requires_ascend
+class TestAscendEmbeddingUBStress:
+    def test_forward_600k_tokens_fp32_widen(self):
+        """600k bf16 tokens widened to fp32 overflows a full-span id buffer
+        (~96 KB queues + ~120 KB ids) on a 40-core 910B."""
+        from rl_engine import _C_npu
+
+        generator = torch.Generator(device="cpu").manual_seed(81)
+        vocab, hidden, num_tokens = 1024, 4096, 600_000
+        weight = torch.randn(vocab, hidden, dtype=torch.bfloat16, generator=generator).to("npu")
+        token_ids = torch.randint(
+            0, vocab, (num_tokens,), generator=generator
+        ).long().to("npu")
+        out = _C_npu.embedding_ascend(token_ids, weight, True, 40)
+        assert out.shape == (num_tokens, hidden) and out.dtype == torch.float32
+        sample = torch.arange(0, num_tokens, 5000, device="npu")
+        assert torch.equal(out.index_select(0, sample), weight[token_ids.index_select(0, sample)].float())
+        del out, weight, token_ids
+        torch.npu.empty_cache()
+
+    def test_backward_300k_tokens(self):
+        """300k tokens, bf16: fixed UB is ~112 KB, so a full-span 3*n meta
+        buffer (~90 KB) would overflow 192 KB."""
+        generator = torch.Generator(device="cpu").manual_seed(82)
+        vocab, hidden, num_tokens = 32768, 4096, 300_000
+        token_ids = torch.randint(
+            0, vocab, (num_tokens,), generator=generator
+        ).long().to("npu")
+        grad_out = torch.randn(
+            num_tokens, hidden, dtype=torch.bfloat16, generator=generator
+        ).to("npu")
+        got = _dweight(token_ids, grad_out, vocab, hidden, torch.bfloat16)
+        want = _grad_reference(
+            token_ids, grad_out, (vocab, hidden), torch.bfloat16
+        )
+        assert torch.equal(got, want)
+        del got, want, grad_out, token_ids
+        torch.npu.empty_cache()
+
+
+# ---------------------------------------------------------------------------
 # Backward invariance: a group's gradient depends only on its own rows
 # ---------------------------------------------------------------------------
 

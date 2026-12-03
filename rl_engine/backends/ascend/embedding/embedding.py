@@ -26,19 +26,28 @@ _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 # hidden 4096) fall back to the reference formula.
 _MAX_EXACT_SORT_VOCAB = 1 << 24
 
-_CORE_NUM: int | None = None
+# Per-device AIV core count. Properties are per card, so the cache must be
+# keyed by device index rather than shared across the whole process.
+_CORE_NUM: dict[int, int] = {}
 
 
 def _vector_core_num(device: torch.device) -> int:
     """Cached AIV core count used to size the launch grids (0 = unknown)."""
-    global _CORE_NUM
-    if _CORE_NUM is None:
+    index = device.index
+    if index is None:
+        try:
+            index = int(torch.npu.current_device())
+        except Exception:  # pragma: no cover - no active device
+            index = 0
+    cached = _CORE_NUM.get(index)
+    if cached is None:
         try:
             props = torch.npu.get_device_properties(device)
-            _CORE_NUM = int(getattr(props, "vector_core_num", 0) or 0)
+            cached = int(getattr(props, "vector_core_num", 0) or 0)
         except Exception:  # pragma: no cover - properties unavailable
-            _CORE_NUM = 0
-    return _CORE_NUM
+            cached = 0
+        _CORE_NUM[index] = cached
+    return cached
 
 
 def _deterministic_embedding_grad_weight(

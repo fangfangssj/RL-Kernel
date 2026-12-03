@@ -142,7 +142,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("embedding_ascend_dweight",
           &embedding_ascend_dweight_auto,
           py::arg("token_ids"),
-          py::arg("grad_rows"),
+          py::arg("grad_output"),
           py::arg("vocab"),
           py::arg("hidden"),
           py::arg("weight_dtype"),
