@@ -154,6 +154,16 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     ASCEND_DETERMINISTIC_ATTENTION = (
         "rl_engine.kernels.ops.ascend.attention.deterministic_attn.DeterministicAttentionAscendOp"
     )
+    # Ascend/CPU deterministic router scores + stable top-k.
+    ASCEND_ROUTER = "rl_engine.kernels.ops.ascend.moe.router.RouterAscendOp"
+    PYTORCH_NATIVE_ROUTER = "rl_engine.kernels.ops.pytorch.moe.router.NativeRouterOp"
+    # Ascend/CPU deterministic router auxiliary loss.
+    ASCEND_ROUTER_AUX_LOSS = (
+        "rl_engine.kernels.ops.ascend.moe.router_aux_loss.RouterAuxLossAscendOp"
+    )
+    PYTORCH_NATIVE_ROUTER_AUX_LOSS = (
+        "rl_engine.kernels.ops.pytorch.moe.router_aux_loss.NativeRouterAuxLossOp"
+    )
 
     # RMSNorm(pre-norm / QK-Norm) - pure Pytorch reference(ws1 ground-truth)
     TRITON_RMS_NORM = "rl_engine.kernels.ops.triton.rmsnorm_triton.RMSNormTritonOp"
@@ -615,6 +625,8 @@ class KernelRegistry:
                 ],
                 # Default dispatch logic for new operators
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
+                "router": [OpBackend.PYTORCH_NATIVE_ROUTER],
+                "router_aux_loss": [OpBackend.PYTORCH_NATIVE_ROUTER_AUX_LOSS],
                 "rope": [
                     OpBackend.CUDA_ROPE_SM90,
                     OpBackend.TRITON_ROPE,
@@ -655,6 +667,8 @@ class KernelRegistry:
                     OpBackend.PYTORCH_BATCH_INVARIANT_LOGP,
                 ],
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
+                "router": [OpBackend.PYTORCH_NATIVE_ROUTER],
+                "router_aux_loss": [OpBackend.PYTORCH_NATIVE_ROUTER_AUX_LOSS],
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
@@ -701,6 +715,8 @@ class KernelRegistry:
                     OpBackend.PYTORCH_BATCH_INVARIANT_LOGP,
                 ],
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
+                "router": [OpBackend.PYTORCH_NATIVE_ROUTER],
+                "router_aux_loss": [OpBackend.PYTORCH_NATIVE_ROUTER_AUX_LOSS],
                 "rms_norm": [
                     OpBackend.TRITON_RMS_NORM,
                     OpBackend.PYTORCH_NATIVE_RMS_NORM,
@@ -733,6 +749,8 @@ class KernelRegistry:
                 "pack": [OpBackend.PYTORCH_PACK],
                 "batch_invariant_logp": [OpBackend.PYTORCH_BATCH_INVARIANT_LOGP],
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
+                "router": [OpBackend.PYTORCH_NATIVE_ROUTER],
+                "router_aux_loss": [OpBackend.PYTORCH_NATIVE_ROUTER_AUX_LOSS],
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
@@ -801,6 +819,14 @@ class KernelRegistry:
         ]
         self._priority_map["npu"]["det_gemm"] = [
             OpBackend.ASCEND_DET_GEMM,
+        ]
+        self._priority_map["npu"]["router"] = [
+            OpBackend.ASCEND_ROUTER,
+            OpBackend.PYTORCH_NATIVE_ROUTER,
+        ]
+        self._priority_map["npu"]["router_aux_loss"] = [
+            OpBackend.ASCEND_ROUTER_AUX_LOSS,
+            OpBackend.PYTORCH_NATIVE_ROUTER_AUX_LOSS,
         ]
         logger.info(f"KernelRegistry initialized for {device_ctx.device_type}")
         self._adjust_priority_for_hardware()

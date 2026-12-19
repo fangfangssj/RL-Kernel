@@ -31,6 +31,7 @@ Every operator page should include:
 - [Pack and Pad](pack-and-pad.md)
 - [Matmul](matmul.md)
 - [Sampling](sampling.md)
+- [MoE Router Scores and Stable Top-k](router.md)
 - [Token Embedding](embedding.md)
 - [Final Logit Softcap](final-logit-softcap.md)
 - [Operator Doc Template](../contributing/operator-doc-template.md)

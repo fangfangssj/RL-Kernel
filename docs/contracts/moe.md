@@ -142,3 +142,29 @@ Run the foundation tests without accelerator hardware:
 ```shell
 python -m pytest tests/contracts/operators/test_moe_contract.py tests/reference/test_moe_numerical_reference.py -q
 ```
+
+## Router auxiliary loss profile
+
+The Switch load-balancing loss is disabled by default. Enabling it requires
+a finite nonnegative FP32 coefficient. The Qwen3.6 profile uses 0.001.
+Router-specific accuracy tolerances are pending. Tests use the shared
+reduction tolerances and require exact expert IDs and counts.
+
+Profile `moe.aux_loss.qwen3_switch_softmax.v1`
+(`rl_engine/contracts/operators/router_aux_loss.py`)：
+
+| Boundary | Rule |
+| --- | --- |
+| Input | Router logits `[T, E]` (FP32/BF16/FP16, cast once to FP32 for arithmetic); optional int64 selected IDs `[T, K]`; optional boolean `valid_mask [T]`; optional int64 `logical_ids [T]`. `E <= 4096`, `K <= 128`; selected IDs must be in range and distinct within a valid token; `logical_ids` must be unique among valid rows. CPU reference raises `MoEContractError`; on NPU duplicate `logical_ids` raise `MoEContractError`, while duplicate/out-of-range supplied `expert_ids` and non-finite valid logits produce non-finite loss |
+| Softmax | Full FP32 softmax over all `E` experts using `moe.softmax_fixed_tree.v1` max-shift/exp/adjacent-pair tree, independently of normalized selected gate weights |
+| Frequency | `count_e` = number of top-k slot selections of expert `e` over valid tokens (exact int64, `sum_e count_e = N*K`); `f_e = count_e / N` |
+| Probability mean | `prob_sum_e` = FP32 accumulation over valid tokens in canonical logical-token-id ascending order (row order when no logical IDs), sequentially per token (`acc = acc + row`) in the kernel and fixed-order reference; `p_e = prob_sum_e / N`. The cross-rank combine reduces per-rank partial sums with the adjacent-pair tree in ascending rank order (single-rank bitwise equal; multi-rank not claimed bitwise equal to one sequential pass) |
+| Loss | `raw_loss = E * tree_sum_expert_ascending(f_e * p_e)`; `loss = coefficient * raw_loss` (HF reference has no `/K`; uniform routing gives `raw_loss = K`) |
+| Denominator | `N` = valid tokens in the complete loss domain; for the HF model this is concatenated layer-token rows (`num_layers * valid_tokens_per_layer`), so callers must keep one complete domain per call |
+| Mask | Excluded rows do not enter `N`, counts, probabilities or gradients; they receive exact zero gradient and may carry non-finite padding values |
+| Empty | `T=0` or all-masked (`N=0`) define exact zero loss, zero stats and zero gradients instead of the HF reference's 0/0 NaN; excluded from acceptance samples |
+| VJP | `g_e = (coefficient * E) * f_e / N`; `C_t = tree_sum_expert_ascending(g_e * p_{t,e})`; `dlogits_{t,e} = upstream * (p_{t,e} * (g_e - C_t))` on valid rows, zero on excluded rows; cast once RNE to logits dtype. First-order only: `create_graph=True` / double backward raises `RuntimeError` on both CPU and NPU paths |
+| Discrete IDs | Selected expert IDs are int64 and non-differentiable; top-k selection is discontinuous at exact ties/boundaries. Exact ties resolve to smaller expert ID; gradient is piecewise at fixed IDs |
+| Order/combine | Gate-weight VJP and auxiliary VJP are separate; combined dLogits is their fixed-order sum. Main gate weights are renormalized selected softmax and are not an input to the auxiliary formula |
+| Cross-rank | Canonical partial stats combine validates contiguous ranks `0..W-1`, exact int counts and `counts.sum() == N*K`; probability sums reduce in ascending rank order with the adjacent-pair tree. Partial tensors may be on the compute device and are copied to CPU by combine (synchronizing if needed). A disabled config combines to zero `loss` and zero `g_coefficients` while still reporting statistics/`raw_loss`. Callers handle transport between ranks |
+| Traceability | `ROUTER_AUX_LOSS_TRACEABILITY` in the contract module records the transformers path/version and pinned spec fields; formula and denominator are versioned in `AuxLossConfig.version` and result `execution` |

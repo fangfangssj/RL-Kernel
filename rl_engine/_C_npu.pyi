@@ -97,3 +97,35 @@ def det_gemm_ascend_db_transposed(
     dc: torch.Tensor,
 ) -> torch.Tensor: ...
 def det_gemm_rowwise_ascend_fwd_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor: ...
+def router_topk_forward(
+    logits: torch.Tensor,
+    top_k: int,
+    normalize: bool = True,
+    routing_scale: float = 1.0,
+) -> list[torch.Tensor]: ...
+def router_topk_backward(
+    logits: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    grad_weights: torch.Tensor,
+    top_k: int,
+    normalize: bool = True,
+    routing_scale: float = 1.0,
+) -> torch.Tensor: ...
+def router_aux_loss_forward(
+    logits: torch.Tensor,
+    coefficient: float,
+    top_k: int,
+    expert_ids: torch.Tensor | None = None,
+    valid_mask: torch.Tensor | None = None,
+    order: torch.Tensor | None = None,
+    chunk_rows: int = 0,
+) -> list[torch.Tensor]: ...
+def router_aux_loss_backward(
+    logits: torch.Tensor,
+    probabilities: torch.Tensor,
+    g_coefficients: torch.Tensor,
+    grad_loss: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    chunk_rows: int = 0,
+) -> torch.Tensor: ...

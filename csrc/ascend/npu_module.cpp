@@ -48,6 +48,34 @@ torch::Tensor lm_head_ascend_forward(torch::Tensor hidden,
 
 torch::Tensor det_gemm_rowwise_ascend_fwd_fp32(torch::Tensor a, torch::Tensor b);
 
+std::vector<torch::Tensor> router_topk_ascend_forward(torch::Tensor logits,
+                                                      int64_t top_k,
+                                                      bool normalize,
+                                                      double routing_scale);
+torch::Tensor router_topk_ascend_backward(torch::Tensor logits,
+                                          torch::Tensor ids,
+                                          torch::Tensor weights,
+                                          torch::Tensor grad_weights,
+                                          int64_t top_k,
+                                          bool normalize,
+                                          double routing_scale);
+
+std::vector<torch::Tensor> router_aux_loss_ascend_forward(
+    torch::Tensor logits,
+    double coefficient,
+    int64_t top_k,
+    c10::optional<torch::Tensor> expert_ids,
+    c10::optional<torch::Tensor> valid_mask,
+    c10::optional<torch::Tensor> order,
+    int64_t chunk_rows);
+torch::Tensor router_aux_loss_ascend_backward(
+    torch::Tensor logits,
+    torch::Tensor probabilities,
+    torch::Tensor g_coefficients,
+    torch::Tensor grad_loss,
+    c10::optional<torch::Tensor> valid_mask,
+    int64_t chunk_rows);
+
 torch::Tensor fused_linear_logp_ascend_forward(torch::Tensor hidden,
                                                torch::Tensor weight,
                                                torch::optional<torch::Tensor> bias,
@@ -143,6 +171,42 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("det_gemm_rowwise_ascend_fwd_fp32",
           &det_gemm_rowwise_ascend_fwd_fp32,
           "Rowwise FP32-accumulation deterministic GEMM (Ascend C)");
+    m.def("router_topk_forward",
+          &router_topk_ascend_forward,
+          py::arg("logits"),
+          py::arg("top_k"),
+          py::arg("normalize") = true,
+          py::arg("routing_scale") = 1.0,
+          "Deterministic MoE router scores and stable top-k (Ascend C forward)");
+    m.def("router_topk_backward",
+          &router_topk_ascend_backward,
+          py::arg("logits"),
+          py::arg("ids"),
+          py::arg("weights"),
+          py::arg("grad_weights"),
+          py::arg("top_k"),
+          py::arg("normalize") = true,
+          py::arg("routing_scale") = 1.0,
+          "Deterministic MoE router gate-weight gradient (Ascend C backward)");
+    m.def("router_aux_loss_forward",
+          &router_aux_loss_ascend_forward,
+          py::arg("logits"),
+          py::arg("coefficient"),
+          py::arg("top_k"),
+          py::arg("expert_ids") = py::none(),
+          py::arg("valid_mask") = py::none(),
+          py::arg("order") = py::none(),
+          py::arg("chunk_rows") = 0,
+          "Deterministic MoE router auxiliary loss forward (Ascend C)");
+    m.def("router_aux_loss_backward",
+          &router_aux_loss_ascend_backward,
+          py::arg("logits"),
+          py::arg("probabilities"),
+          py::arg("g_coefficients"),
+          py::arg("grad_loss"),
+          py::arg("valid_mask") = py::none(),
+          py::arg("chunk_rows") = 0,
+          "Deterministic MoE router auxiliary loss VJP (Ascend C)");
     m.def("det_gemm_ascend_fwd",
           &det_gemm_ascend_fwd,
           "Batch-invariant deterministic GEMM (Ascend C forward, bf16)");

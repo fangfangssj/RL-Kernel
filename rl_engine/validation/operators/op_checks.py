@@ -569,6 +569,59 @@ def _compare_output(
             message=f"shape mismatch: candidate={tuple(candidate.shape)} gold={tuple(gold.shape)}",
         )
 
+    if not candidate.is_floating_point() or not gold.is_floating_point():
+        base_message = f"exact discrete comparison{': ' + message if message else ''}"
+        if candidate.dtype != gold.dtype:
+            return OutputCheck(
+                output_index=output_index,
+                shape=tuple(candidate.shape),
+                candidate_dtype=str(candidate.dtype),
+                gold_dtype=str(gold.dtype),
+                atol=0.0,
+                rtol=0.0,
+                max_abs_error=float("inf"),
+                mean_abs_error=float("inf"),
+                max_rel_error=float("inf"),
+                passed=False,
+                judgment=judgment,
+                comparison_lhs_role=comparison_lhs_role,
+                comparison_rhs_role=comparison_rhs_role,
+                message=(
+                    f"dtype mismatch: candidate={candidate.dtype} gold={gold.dtype}; "
+                    f"{base_message}"
+                ),
+            )
+        candidate_exact = candidate.detach().cpu()
+        gold_exact = gold.detach().cpu()
+        mismatch = candidate_exact != gold_exact
+        mismatch_count = int(mismatch.sum().item())
+        abs_error_exact = (candidate_exact.double() - gold_exact.double()).abs()
+        if abs_error_exact.numel() == 0:
+            max_abs_error = 0.0
+            mean_abs_error = 0.0
+            max_rel_error = 0.0
+        else:
+            max_abs_error = float(abs_error_exact.max().item())
+            mean_abs_error = float(abs_error_exact.mean().item())
+            rel_error_exact = abs_error_exact / gold_exact.double().abs().clamp_min(1.0)
+            max_rel_error = float(rel_error_exact.max().item())
+        return OutputCheck(
+            output_index=output_index,
+            shape=tuple(candidate.shape),
+            candidate_dtype=str(candidate.dtype),
+            gold_dtype=str(gold.dtype),
+            atol=0.0,
+            rtol=0.0,
+            max_abs_error=max_abs_error,
+            mean_abs_error=mean_abs_error,
+            max_rel_error=max_rel_error,
+            passed=mismatch_count == 0,
+            judgment=judgment,
+            comparison_lhs_role=comparison_lhs_role,
+            comparison_rhs_role=comparison_rhs_role,
+            message=f"{base_message}; mismatched={mismatch_count}",
+        )
+
     candidate_fp32 = candidate.float()
     gold_fp32 = gold.float()
     abs_error = (candidate_fp32 - gold_fp32).abs()

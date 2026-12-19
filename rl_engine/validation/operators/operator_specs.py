@@ -197,6 +197,16 @@ OP_SPECS = {
         },
         grad_input_names=("a", "b"),
     ),
+    "router": OperatorSpec(
+        name="router",
+        op_class="reduction",
+        gold_path="rl_engine.kernels.ops.pytorch.moe.router.NativeRouterOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.kernels.ops.pytorch.moe.router.NativeRouterOp",
+            "ascend": "rl_engine.kernels.ops.ascend.moe.router.RouterAscendOp",
+        },
+    ),
     "rope": OperatorSpec(
         name="rope",
         op_class="elementwise",

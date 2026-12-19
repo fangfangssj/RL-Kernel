@@ -30,6 +30,7 @@ def make_operator_inputs(
         "pack": _make_pack_inputs,
         "matmul": _make_matmul_inputs,
         "det_gemm": _make_det_gemm_inputs,
+        "router": _make_router_inputs,
         "attention": _make_attention_inputs,
         "prefix_shared_attention": _make_prefix_shared_attention_inputs,
         "cp_attention": _make_cp_attention_inputs,
@@ -60,6 +61,8 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "pack": f"{batch}x{seq}x{_normalized_dim(args)}",
         "matmul": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
         "det_gemm": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
+        "router": f"{batch}x{seq}x{_normalized_dim(args)}x"
+        f"{_arg_int(args, 'num_experts', 256)}x{_arg_int(args, 'top_k', 8)}",
         "attention": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
         "prefix_shared_attention": f"{batch}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}"
         f"x{seq}x{DEFAULT_HEAD_DIM}",
@@ -146,6 +149,30 @@ def _make_det_gemm_inputs(
     return {
         "a": _floating_tensor((m_dim, k_dim), args, dtype, device, offset=0),
         "b": _floating_tensor((k_dim, n_dim), args, dtype, device, offset=1),
+    }
+
+
+def _make_router_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    from rl_engine.contracts.operators.moe_numerical import MoENumericalContract
+
+    batch, seq = _batch_seq(args)
+    hidden_dim = _normalized_dim(args)
+    num_experts = _arg_int(args, "num_experts", 256)
+    top_k = _arg_int(args, "top_k", 8)
+    tokens = batch * seq
+    contract = MoENumericalContract(
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden_size=hidden_dim,
+        input_dtype="float32",
+        output_dtype="bfloat16",
+    )
+    return {
+        "hidden": _floating_tensor((tokens, hidden_dim), args, dtype, device, offset=0),
+        "weight": _floating_tensor((num_experts, hidden_dim), args, dtype, device, offset=1),
+        "contract": contract,
     }
 
 
